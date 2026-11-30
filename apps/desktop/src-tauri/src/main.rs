@@ -264,6 +264,8 @@ fn main() {
         .expect("Harnold konnte nicht starten");
 
     app.run(|app_handle, event| match event {
+        // Dock icon clicked (macOS only).
+        #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main_window(app_handle),
         RunEvent::Exit => stop_core(app_handle),
         _ => {}

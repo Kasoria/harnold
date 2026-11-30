@@ -12,6 +12,7 @@ import { agentBackendSettings, type AgentBackendId } from "./agent-backend-setti
 import { codexSettings } from "./codex-auth.ts";
 import { nativeSettings } from "./backends/native/settings.ts";
 import { t } from "./i18n.ts";
+import { linkPath } from "./platform.ts";
 
 /**
  * How the agent talks to Claude:
@@ -63,9 +64,9 @@ export function claudeProfileForEnvironment(environmentId: string): ClaudeProfil
   const userConfigDirectory = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
   for (const entryName of sharedUserEntries) {
     const sourcePath = path.join(userConfigDirectory, entryName);
-    const linkPath = path.join(configDirectory, entryName);
+    const sharedEntryPath = path.join(configDirectory, entryName);
     try {
-      if (fs.existsSync(sourcePath) && !fs.lstatSync(linkPath, { throwIfNoEntry: false })) fs.symlinkSync(sourcePath, linkPath);
+      if (fs.existsSync(sourcePath) && !fs.lstatSync(sharedEntryPath, { throwIfNoEntry: false })) linkPath(sourcePath, sharedEntryPath);
     } catch {
       /* sharing is best effort */
     }

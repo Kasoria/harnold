@@ -12,12 +12,25 @@ const cacheDirectory = path.join(desktopDirectory, ".cache");
 const resourcesDirectory = path.join(desktopDirectory, "resources");
 const binariesDirectory = path.join(desktopDirectory, "src-tauri/binaries");
 
+const isWindows = process.platform === "win32";
+if (process.platform !== "darwin" && !isWindows) throw new Error(`Desktop-Bundle nur für macOS und Windows (nicht ${process.platform})`);
 const nodeArch = process.arch === "arm64" ? "arm64" : "x64";
-const rustTriple = process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+const rustTriple = `${process.arch === "arm64" ? "aarch64" : "x86_64"}-${isWindows ? "pc-windows-msvc" : "apple-darwin"}`;
+/** Official Node archive and the binary inside it. */
+const nodeDistribution = isWindows
+  ? { archiveName: `node-v${nodeVersion}-win-${nodeArch}.zip`, binaryInArchive: `node-v${nodeVersion}-win-${nodeArch}/node.exe` }
+  : { archiveName: `node-v${nodeVersion}-darwin-${nodeArch}.tar.gz`, binaryInArchive: `node-v${nodeVersion}-darwin-${nodeArch}/bin/node` };
+/** node-pty prebuild folder of this machine. */
+const ownPtyPlatform = `${process.platform}-${nodeArch}`;
+/** Windows: its own bsdtar (also unpacks .zip); a GNU tar from Git on PATH would read "C:\…" as a remote host. */
+const tarCommand = isWindows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 
 function run(command: string, args: string[], workingDirectory = repositoryDirectory) {
   console.log(`> ${command} ${args.join(" ")}`);
-  execFileSync(command, args, { cwd: workingDirectory, stdio: "inherit" });
+  // Windows: pnpm is a .cmd file and starts only through the shell; arguments with spaces are quoted for it.
+  const useShell = isWindows && command === "pnpm";
+  const commandArguments = useShell ? args.map((argument) => (/\s/.test(argument) ? `"${argument}"` : argument)) : args;
+  execFileSync(command, commandArguments, { cwd: workingDirectory, stdio: "inherit", shell: useShell });
 }
 
 async function download(url: string): Promise<Buffer> {
@@ -28,8 +41,8 @@ async function download(url: string): Promise<Buffer> {
 
 /** Official Node build (self-contained, unlike Homebrew's), verified against SHASUMS256. */
 async function prepareNodeRuntime() {
-  const archiveName = `node-v${nodeVersion}-darwin-${nodeArch}.tar.gz`;
-  const extractedNodeBinary = path.join(cacheDirectory, `node-v${nodeVersion}-darwin-${nodeArch}`, "bin/node");
+  const { archiveName, binaryInArchive } = nodeDistribution;
+  const extractedNodeBinary = path.join(cacheDirectory, binaryInArchive);
   if (!fs.existsSync(extractedNodeBinary)) {
     fs.mkdirSync(cacheDirectory, { recursive: true });
     const baseUrl = `https://nodejs.org/dist/v${nodeVersion}`;
@@ -41,11 +54,11 @@ async function prepareNodeRuntime() {
     if (actualChecksum !== expectedChecksum) throw new Error(`Prüfsumme falsch für ${archiveName}`);
     const archivePath = path.join(cacheDirectory, archiveName);
     fs.writeFileSync(archivePath, archive);
-    run("tar", ["-xzf", archivePath, "-C", cacheDirectory]);
+    run(tarCommand, ["-xf", archivePath, "-C", cacheDirectory]);
     fs.rmSync(archivePath);
   }
   fs.mkdirSync(binariesDirectory, { recursive: true });
-  const sidecarPath = path.join(binariesDirectory, `node-${rustTriple}`);
+  const sidecarPath = path.join(binariesDirectory, `node-${rustTriple}${isWindows ? ".exe" : ""}`);
   fs.copyFileSync(extractedNodeBinary, sidecarPath);
   fs.chmodSync(sidecarPath, 0o755);
 }
@@ -72,17 +85,23 @@ function prepareCore() {
 }
 
 /**
- * node-pty (terminal) is the only native module: keep this Mac's prebuild, make spawn-helper executable
+ * node-pty (terminal) is the only native module: keep this machine's prebuild. macOS: make spawn-helper executable
  * (missing in the npm package) and sign both, since notarization rejects unsigned Mach-O files in the bundle.
  */
 function prepareNativeModules(coreTarget: string) {
   const prebuildsDirectory = path.join(coreTarget, "node_modules/node-pty/prebuilds");
   if (!fs.existsSync(prebuildsDirectory)) return;
-  const ownPlatform = `darwin-${nodeArch}`;
   for (const platformDirectory of fs.readdirSync(prebuildsDirectory)) {
-    if (platformDirectory !== ownPlatform) fs.rmSync(path.join(prebuildsDirectory, platformDirectory), { recursive: true, force: true });
+    if (platformDirectory !== ownPtyPlatform) fs.rmSync(path.join(prebuildsDirectory, platformDirectory), { recursive: true, force: true });
   }
-  const nativeFiles = [path.join(prebuildsDirectory, ownPlatform, "pty.node"), path.join(prebuildsDirectory, ownPlatform, "spawn-helper")].filter((filePath) => fs.existsSync(filePath));
+  if (isWindows) {
+    // Debug symbols are only needed for crash analysis and make up most of the folder.
+    for (const fileName of fs.readdirSync(path.join(prebuildsDirectory, ownPtyPlatform), { recursive: true }) as string[]) {
+      if (fileName.endsWith(".pdb")) fs.rmSync(path.join(prebuildsDirectory, ownPtyPlatform, fileName), { force: true });
+    }
+    return;
+  }
+  const nativeFiles = [path.join(prebuildsDirectory, ownPtyPlatform, "pty.node"), path.join(prebuildsDirectory, ownPtyPlatform, "spawn-helper")].filter((filePath) => fs.existsSync(filePath));
   for (const nativeFile of nativeFiles) fs.chmodSync(nativeFile, 0o755);
   const identity = signingIdentity();
   if (!identity) return;

@@ -5,6 +5,7 @@ import { database, type Project } from "./db.ts";
 import { environmentStore } from "./environments.ts";
 import type { MemoryScope } from "./memory.ts";
 import { t } from "./i18n.ts";
+import { expandHomePath } from "./platform.ts";
 
 /**
  * Folders Harnold may work in, beyond the project folder itself. They belong to a memory level
@@ -38,7 +39,7 @@ database.exec(`
 
 /** Absolute, without trailing slash; `~` = home. */
 export function normalizeFolderPath(rawPath: string): string {
-  const expanded = rawPath.trim().replace(/^~(?=$|\/)/, os.homedir());
+  const expanded = expandHomePath(rawPath.trim());
   const resolved = path.resolve(expanded).replace(/\/+$/, "");
   return resolved || "/";
 }
@@ -139,7 +140,8 @@ export type FolderBrowseResult = {
 export function browseFolders(rawPath: string | undefined): FolderBrowseResult {
   const startPath = normalizeFolderPath(rawPath?.trim() || os.homedir());
   let currentPath = startPath;
-  while (currentPath !== "/" && !fs.statSync(currentPath, { throwIfNoEntry: false })?.isDirectory()) currentPath = path.dirname(currentPath);
+  // path.dirname of a root ("/", "C:\\") is the root itself.
+  while (path.dirname(currentPath) !== currentPath && !fs.statSync(currentPath, { throwIfNoEntry: false })?.isDirectory()) currentPath = path.dirname(currentPath);
   let folders: { name: string; path: string }[] = [];
   try {
     folders = fs
@@ -158,5 +160,5 @@ export function browseFolders(rawPath: string | undefined): FolderBrowseResult {
     seenPaths.add(shortcut.path);
     return true;
   });
-  return { path: currentPath, parent: currentPath === "/" ? null : path.dirname(currentPath), folders, shortcuts };
+  return { path: currentPath, parent: path.dirname(currentPath) === currentPath ? null : path.dirname(currentPath), folders, shortcuts };
 }

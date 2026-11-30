@@ -72,9 +72,9 @@ Volumes `harnold-data` (Projekte, Datenbank) und `harnold-home` (Logins, Tools) 
 
 ## Release aus der Cloud (ohne lokalen Mac)
 
-Der Workflow `.github/workflows/desktop-release.yml` baut, signiert und notarisiert die macOS-App auf einem GitHub-macOS-Runner, veröffentlicht das Release, pusht den Versions-Commit und baut danach das Server-Image.
+Der Workflow `.github/workflows/desktop-release.yml` baut, signiert und notarisiert die macOS-App auf einem GitHub-macOS-Runner, baut parallel den Windows-Installer (unsigniert) auf einem Windows-Runner, veröffentlicht beides als ein Release (gemeinsames `latest.json`), pusht den Versions-Commit und baut danach das Server-Image.
 
-Start (vom Server oder überall mit `gh`): `gh workflow run desktop-release.yml -f version=0.20.1 -f notes="Was ist neu"`
+Start (vom Server oder überall mit `gh`): `gh workflow run desktop-release.yml -f version=0.20.1 -f notes="Was ist neu"` · nur bauen ohne Veröffentlichen: zusätzlich `-f publish=false` (Installer dann als Artefakte am Lauf).
 
 Einmalig als Repo-Secrets (`gh secret set <NAME> --repo Kasoria/harnold`):
 

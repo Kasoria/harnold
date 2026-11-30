@@ -20,6 +20,7 @@ import { channelFieldDefinitions } from "./channels/types.ts";
 import { mailAutonomyLabels, mailInboxInputSchema, mailInboxStore } from "./mail/inbox.ts";
 import { teamStore } from "./agents.ts";
 import { t } from "./i18n.ts";
+import { expandHomePath } from "./platform.ts";
 
 /**
  * Tools that let the agent set Harnold up itself (projects, settings, integrations, plugins, channels, skills),
@@ -29,7 +30,7 @@ import { t } from "./i18n.ts";
 /** Creates a project record + folder, like the "Neues Projekt" dialog. */
 export function createProjectRecord(name: string, projectPath?: string, environmentId?: string | null): Project {
   const folderName = name.trim().replace(/[^\w.-]+/g, "-").toLowerCase();
-  const resolvedPath = path.resolve((projectPath?.trim() || path.join(config.projectsDirectory, folderName)).replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
+  const resolvedPath = path.resolve(expandHomePath(projectPath?.trim() || path.join(config.projectsDirectory, folderName)));
   fs.mkdirSync(resolvedPath, { recursive: true });
   const project = projectStore.create(name.trim(), resolvedPath);
   if (environmentId) environmentStore.assignProject(project.id, environmentId);

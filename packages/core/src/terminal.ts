@@ -57,7 +57,8 @@ function ensureSpawnHelperExecutable(packageDirectory: string) {
 }
 
 function defaultShell(): string {
-  if (process.platform === "win32") return process.env.COMSPEC ?? "powershell.exe";
+  // Windows: PowerShell (always present) rather than cmd.exe, which ComSpec points to.
+  if (process.platform === "win32") return "powershell.exe";
   const candidates = [process.env.SHELL, "/bin/zsh", "/bin/bash", "/bin/sh"].filter((shellPath): shellPath is string => Boolean(shellPath));
   return candidates.find((shellPath) => fs.existsSync(shellPath)) ?? "/bin/sh";
 }
@@ -96,7 +97,7 @@ export function createTerminal(project: { id: string; path: string }, size: { co
   const session: TerminalSession = {
     id: randomUUID(),
     projectId: project.id,
-    title: path.basename(workingDirectory) || (shellPath.split("/").pop() ?? "shell"),
+    title: path.basename(workingDirectory) || (shellPath.split(/[\\/]/).pop() ?? "shell"),
     workingDirectory,
     createdAt: Date.now(),
     exited: false,

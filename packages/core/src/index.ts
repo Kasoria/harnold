@@ -59,6 +59,7 @@ import { memoryFiles } from "./memory-files.ts";
 import { createProjectRecord } from "./setup-tools.ts";
 import { managedFiles, resolveManagedFile } from "./managed-files.ts";
 import { languageSettings, parseLanguage, runWithLanguage, t } from "./i18n.ts";
+import { expandHomePath } from "./platform.ts";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -415,7 +416,7 @@ function emptyOrNewSession(projectId: string, agentId: string | null = null) {
 
 /** Folders added to a chat: absolute, existing, without duplicates (`~` = home). */
 function chatDirectories(requestedDirectories: string[]): string[] {
-  const resolved = requestedDirectories.map((directory) => path.resolve(directory.replace(/^~(?=$|\/)/, os.homedir())));
+  const resolved = requestedDirectories.map((directory) => path.resolve(expandHomePath(directory)));
   for (const directory of resolved) {
     if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) throw new Error(t("Ordner nicht gefunden: {0}", directory));
   }

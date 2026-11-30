@@ -1,9 +1,13 @@
 // Harnold desktop: starts the bundled Core (Node sidecar) and shows its UI in a native window.
+// Windows: no console window next to the app in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::fs::{self, File};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +22,9 @@ const CORE_PORT: u16 = 4327;
 /// Generous: an imported workspace is applied during the start. A core that crashes is noticed right away.
 const CORE_START_TIMEOUT: Duration = Duration::from_secs(600);
 const MAIN_WINDOW_LABEL: &str = "main";
+/// Windows: start console programs (node.exe, taskkill) without opening a console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct CoreProcess(Mutex<Option<Child>>);
 
@@ -41,6 +48,7 @@ fn core_address() -> SocketAddr {
 }
 
 /// GUI apps on macOS get a minimal PATH; the agent needs the user's (git, brew, claude …).
+#[cfg(not(windows))]
 fn login_shell_path() -> Option<String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let mut child = Command::new(shell)
@@ -64,6 +72,13 @@ fn login_shell_path() -> Option<String> {
     (!shell_path.is_empty()).then_some(shell_path)
 }
 
+/// Windows hands GUI apps the full user PATH already.
+#[cfg(windows)]
+fn effective_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+#[cfg(not(windows))]
 fn effective_path() -> String {
     let fallback = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string();
     login_shell_path().unwrap_or_else(|| match std::env::var("PATH") {
@@ -83,14 +98,17 @@ fn start_core(app: &AppHandle) -> Result<Child, String> {
         .parent()
         .ok_or("Programmordner nicht gefunden")?
         .to_path_buf();
-    let node_binary = executable_directory.join("node");
+    let node_binary = executable_directory.join(if cfg!(windows) { "node.exe" } else { "node" });
 
     let log_directory = app.path().app_log_dir().map_err(|error| error.to_string())?;
     fs::create_dir_all(&log_directory).map_err(|error| error.to_string())?;
     let log_file = File::create(log_directory.join("core.log")).map_err(|error| error.to_string())?;
     let error_log_file = log_file.try_clone().map_err(|error| error.to_string())?;
 
-    Command::new(&node_binary)
+    let mut core_command = Command::new(&node_binary);
+    #[cfg(windows)]
+    core_command.creation_flags(CREATE_NO_WINDOW);
+    core_command
         .arg("src/index.ts")
         .current_dir(&core_directory)
         .env("PATH", effective_path())
@@ -133,7 +151,23 @@ fn show_core_error(app: &AppHandle, window: &WebviewWindow, message: &str) {
 
 pub(crate) fn stop_core(app: &AppHandle) {
     let Some(mut core_child) = app.state::<CoreProcess>().0.lock().unwrap().take() else { return };
-    // SIGTERM first so the Core can end its agent subprocesses, then force.
+    terminate_core(&mut core_child);
+}
+
+/// Windows has no SIGTERM: end the Core with its whole process tree (agents, dev servers, terminals).
+#[cfg(windows)]
+fn terminate_core(core_child: &mut Child) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &core_child.id().to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = core_child.kill();
+    let _ = core_child.wait();
+}
+
+/// SIGTERM first so the Core can end its agent subprocesses, then force.
+#[cfg(not(windows))]
+fn terminate_core(core_child: &mut Child) {
     let _ = Command::new("kill").args(["-TERM", &core_child.id().to_string()]).status();
     let stopped_at = Instant::now();
     while stopped_at.elapsed() < Duration::from_secs(3) {

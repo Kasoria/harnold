@@ -10,6 +10,7 @@ import { voiceConfig } from "./voice.ts";
 import { environmentStore } from "./environments.ts";
 import { resolveInsideRoot } from "./paths.ts";
 import { t } from "./i18n.ts";
+import { expandHomePath } from "./platform.ts";
 
 /**
  * Memory = Markdown files (the truth) + a rebuildable SQLite index (FTS5, optional vectors).
@@ -82,7 +83,7 @@ export const memoryConfig = {
   },
   workspaceDirectory(): string {
     const configuredDirectory = memoryConfig.read().workspaceDirectory.trim();
-    return configuredDirectory ? path.resolve(configuredDirectory.replace(/^~(?=$|\/)/, process.env.HOME ?? "~")) : path.join(config.dataDirectory, "memory");
+    return configuredDirectory ? path.resolve(expandHomePath(configuredDirectory)) : path.join(config.dataDirectory, "memory");
   },
 };
 

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ToolDefinition } from "./model-adapters.ts";
 import type { PermissionMode } from "../types.ts";
+import { isWindows, killProcessTree, shellInvocation } from "../../platform.ts";
 
 /**
  * Tools of Harnold's own agent. Names and input fields follow the common coding-agent vocabulary
@@ -171,20 +172,22 @@ export const nativeTools: NativeTool[] = [
   },
   {
     name: "Bash",
-    description: "Führt einen Shell-Befehl im Projektordner aus (stdout + stderr). Optional timeout_ms (Standard 120000).",
+    description: `Führt einen Shell-Befehl im Projektordner aus (${isWindows ? "cmd.exe" : "sh"}, stdout + stderr). Optional timeout_ms (Standard 120000).`,
     risk: "execute",
     inputSchema: { type: "object", properties: { command: { type: "string" }, timeout_ms: { type: "number" } }, required: ["command"] },
     run: (input, context) =>
       new Promise<string>((resolve) => {
         const timeoutMs = Math.min(600_000, Number(input.timeout_ms) || 120_000);
-        // Eigene Prozessgruppe, damit Stop/Timeout auch Kindprozesse (z. B. Dev-Server) beendet.
-        const child = spawn("/bin/sh", ["-c", text(input.command, "command")], { cwd: context.cwd, env: context.env, detached: true });
+        // Eigene Prozessgruppe (Windows: Prozessbaum), damit Stop/Timeout auch Kindprozesse (z. B. Dev-Server) beendet.
+        // Unter Windows öffnet detached ein eigenes Konsolenfenster, dort darum nicht.
+        const shell = shellInvocation(text(input.command, "command"));
+        const child = spawn(shell.command, shell.args, { cwd: context.cwd, env: context.env, detached: !isWindows, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments });
         let output = "";
         let timedOut = false;
         let finished = false;
         const killProcessGroup = () => {
           try {
-            if (child.pid) process.kill(-child.pid, "SIGKILL");
+            if (child.pid) killProcessTree(child.pid);
           } catch {
             child.kill("SIGKILL");
           }

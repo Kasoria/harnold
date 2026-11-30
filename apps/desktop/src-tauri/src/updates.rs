@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Updater, UpdaterExt};
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -37,6 +37,19 @@ pub fn start_update_checks(app: AppHandle) {
     });
 }
 
+/// Windows runs the installer and ends the app with process::exit (no RunEvent::Exit): the Core (node.exe)
+/// has to be stopped first, otherwise its files are locked and the installer cannot replace them.
+fn build_updater(app: &AppHandle) -> Result<Updater, String> {
+    let exit_handle = app.clone();
+    app.updater_builder()
+        .on_before_exit(move || {
+            crate::stop_core(&exit_handle);
+            exit_handle.cleanup_before_exit();
+        })
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 async fn tokio_sleep(duration: Duration) {
     let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
 }
@@ -50,7 +63,7 @@ pub struct AvailableUpdate {
 /// Settings → "Nach Updates suchen": returns the newer version, if any.
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<Option<AvailableUpdate>, String> {
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = build_updater(&app)?;
     let update = updater.check().await.map_err(|error| error.to_string())?;
     Ok(update.map(|update| AvailableUpdate { version: update.version.clone(), notes: update.body.clone() }))
 }
@@ -58,7 +71,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<Option<AvailableUpdate>,
 /// Downloads, installs and restarts; only returns on error.
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = build_updater(&app)?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Err("No update available".into()) };
     update.download_and_install(|_chunk_length, _content_length| {}, || {}).await.map_err(|error| error.to_string())?;
     crate::stop_core(&app);
@@ -66,7 +79,7 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 async fn check_and_offer(app: &AppHandle) -> Result<(), String> {
-    let updater = app.updater().map_err(|error| error.to_string())?;
+    let updater = build_updater(&app)?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Ok(()) };
 
     let current_version = app.package_info().version.to_string();

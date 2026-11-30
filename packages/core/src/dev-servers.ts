@@ -131,6 +131,39 @@ async function macListeningSockets(): Promise<DevServer[]> {
   return [...devServers.values()].map(({ processId: _processId, ...devServer }) => devServer);
 }
 
+/** Windows (desktop app): netstat lists listening sockets with their process, tasklist names the processes. */
+async function windowsListeningSockets(): Promise<DevServer[]> {
+  let listing = "";
+  try {
+    listing = (await execFileAsync("netstat", ["-ano", "-p", "TCP"], { timeout: 3000, windowsHide: true })).stdout;
+  } catch {
+    return [];
+  }
+  const devServers = new Map<number, DevServer & { processId: string }>();
+  for (const line of listing.split(/\r?\n/)) {
+    const columns = line.trim().split(/\s+/);
+    if (columns.length < 5 || columns[0] !== "TCP" || columns[3] !== "LISTENING") continue;
+    const localAddress = columns[1];
+    const host = localAddress.slice(0, localAddress.lastIndexOf(":"));
+    if (!["127.0.0.1", "0.0.0.0", "[::1]", "[::]"].includes(host)) continue;
+    const port = Number(localAddress.slice(localAddress.lastIndexOf(":") + 1));
+    if (!port || devServers.has(port)) continue;
+    devServers.set(port, { port, targetHost: host === "[::1]" ? "::1" : "127.0.0.1", processId: columns[4] });
+  }
+  try {
+    const processListing = (await execFileAsync("tasklist", ["/FO", "CSV", "/NH"], { timeout: 3000, windowsHide: true })).stdout;
+    const processNameById = new Map<string, string>();
+    for (const line of processListing.split(/\r?\n/)) {
+      const [processName, processId] = line.split('","').map((cell) => cell.replace(/^"|"$/g, ""));
+      if (processName && processId) processNameById.set(processId, processName);
+    }
+    for (const devServer of devServers.values()) devServer.processName = processNameById.get(devServer.processId);
+  } catch {
+    // without names the servers are still listed
+  }
+  return [...devServers.values()].map(({ processId: _processId, ...devServer }) => devServer);
+}
+
 /** Docker sidecar (opt-in): containers with published ports, reachable under the Docker service's host name. */
 async function dockerPublishedPorts(): Promise<DevServer[]> {
   const dockerHost = process.env.DOCKER_HOST;
@@ -156,17 +189,17 @@ async function dockerPublishedPorts(): Promise<DevServer[]> {
 }
 
 /** Processes that listen but aren't something to look at. */
-const ignoredProcessPattern = /\b(sshd|cupsd|rapportd|ControlCe|AirPlay|Spotify|Dropbox|postgres|mysqld|redis-server|mongod|containerd|dockerd)\b/i;
+const ignoredProcessPattern = /\b(sshd|cupsd|rapportd|ControlCe|AirPlay|Spotify|Dropbox|postgres|mysqld|redis-server|mongod|containerd|dockerd|svchost|lsass|wininit|services|spoolsv|OneDrive)\b/i;
 /** Runtimes dev servers run in (npm run dev, vite, next, python -m http.server, rails …). */
 const appRuntimePattern = /^(node|nodejs|bun|deno|python[\d.]*|uvicorn|gunicorn|flask|ruby|rails|puma|php|php-fpm|java|dotnet|go|hugo|caddy|nginx|httpd|vite|next-server|astro|esbuild|wrangler|webpack)$/i;
 
 function executableName(processName: string): string {
   const firstToken = processName.trim().split(/\s+/)[0] ?? "";
-  return firstToken.split("/").pop() ?? firstToken;
+  return (firstToken.split(/[\\/]/).pop() ?? firstToken).replace(/\.exe$/i, "");
 }
 
 export async function listDevServers(): Promise<DevServer[]> {
-  const localServers = process.platform === "linux" ? linuxListeningSockets() : process.platform === "darwin" ? await macListeningSockets() : [];
+  const localServers = process.platform === "linux" ? linuxListeningSockets() : process.platform === "darwin" ? await macListeningSockets() : process.platform === "win32" ? await windowsListeningSockets() : [];
   const seenTargets = new Set<string>();
   // Docker lists a published port once per address family.
   const allServers = [...localServers, ...(await dockerPublishedPorts())].filter((devServer) => {

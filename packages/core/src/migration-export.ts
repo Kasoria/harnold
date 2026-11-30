@@ -11,6 +11,7 @@ import { memoryConfig } from "./memory.ts";
 import { importFolderName, supportedArchiveFormat, type ImportManifest } from "./import-apply.ts";
 import { settingsStore } from "./settings.ts";
 import { measureAgentHomes, stageAgentHomes } from "./agent-homes.ts";
+import { tarExecutable } from "./platform.ts";
 
 const run = promisify(execFile);
 /** Rebuildable or huge; the agent reinstalls them on the other side. */
@@ -198,7 +199,7 @@ export async function createExportArchive(selection: TransferSelection, archiveP
     fs.writeFileSync(archivePath, "", { mode: 0o600 });
     // No macOS metadata: Linux cannot use it and would warn about every single file.
     const macOptions = process.platform === "darwin" ? ["--no-xattrs"] : [];
-    await run("tar", [...macOptions, "-czf", archivePath, "-C", stagingDirectory, "."], { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" }, signal });
+    await run(tarExecutable(), [...macOptions, "-czf", archivePath, "-C", stagingDirectory, "."], { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" }, signal });
     return { unpackedBytes };
   } catch (exportError) {
     fs.rmSync(archivePath, { force: true });

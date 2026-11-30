@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isWindows } from "./platform.ts";
 
 /**
  * Carries the agents' own configuration (Claude Code: ~/.claude + ~/.claude.json, Codex: ~/.codex) along with a
@@ -305,7 +306,14 @@ const mergedJsonFiles = new Set(["settings.json", "keybindings.json", path.join(
 function copyEntry(sourcePath: string, targetPath: string): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const information = fs.lstatSync(sourcePath);
-  if (information.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(sourcePath), targetPath);
+  if (information.isSymbolicLink()) {
+    try {
+      fs.symlinkSync(fs.readlinkSync(sourcePath), targetPath);
+    } catch (linkError) {
+      // Windows without developer mode may not create symlinks; the link is left out then.
+      if (!isWindows) throw linkError;
+    }
+  }
   else if (information.isDirectory()) {
     fs.mkdirSync(targetPath, { recursive: true });
     for (const entryName of fs.readdirSync(sourcePath)) copyEntry(path.join(sourcePath, entryName), path.join(targetPath, entryName));

@@ -6,7 +6,7 @@ Open-Source AI Agent Harness: Chat, Code und Design in einem Workspace. Lizenz: 
 
 - `packages/core` – Core (Node/TS): API, WebSocket, Agent-Runtime (Claude Agent SDK), SQLite
 - `apps/ui` – UI (React/Vite)
-- `apps/desktop` – Mac-App (Tauri), startet den Core als Sidecar
+- `apps/desktop` – Desktop-App für macOS und Windows (Tauri), startet den Core als Sidecar
 - `docs/PRD.md` – Anforderungen
 
 ## Starten
@@ -34,27 +34,31 @@ Das Skript legt `~/harnold` mit `docker-compose.yml` und `.env` (zufälliges Tok
 - **Eigene Pakete:** Der Agent hat im Container `sudo`; Installationen im Home (pip, npm -g, Playwright) bleiben bei Updates erhalten. Systempakete über `HARNOLD_APT_PACKAGES` (siehe `DEPLOY.md`).
 - Weitere Details (Domain, nginx statt Caddy, Backups): `DEPLOY.md`.
 
-## Desktop-App (macOS)
+## Desktop-App (macOS, Windows)
 
 ```bash
 pnpm --filter @harnold/desktop build:app
 ```
 
-Ergebnis: `apps/desktop/src-tauri/target/release/bundle/` (`.app`, `.dmg`). Voraussetzungen: Rust, pnpm. Das Skript lädt das offizielle Node-Binary (geprüft per SHASUMS256), bündelt den Core mit Prod-Abhängigkeiten und baut die UI.
+Ergebnis: `apps/desktop/src-tauri/target/release/bundle/` (macOS: `.app`, `.dmg`; Windows: NSIS-Installer `nsis/*-setup.exe`, Einstellungen in `tauri.windows.conf.json`). Voraussetzungen: Rust, pnpm. Das Skript lädt das offizielle Node-Binary (geprüft per SHASUMS256), bündelt den Core mit Prod-Abhängigkeiten und baut die UI.
 
 - Core läuft auf `127.0.0.1:4327` (Dev-Core auf 4317 kann parallel laufen), gleiche Daten in `~/.harnold`.
-- PATH kommt aus der Login-Shell, damit der Agent git, brew & Co. findet.
+- PATH kommt aus der Login-Shell, damit der Agent git, brew & Co. findet (Windows: PATH des Nutzers).
 - Fenster schließen = ausblenden, Core läuft weiter (Tasks, Channels). Beenden mit ⌘Q.
 - Agent-Programme (Claude Code …) sind nicht enthalten. Harnold nimmt das installierte (`PATH`, `~/.local/bin`) oder lädt es nur auf Klick nach `~/.harnold/runtimes/` (Einstellungen → Claude). Fester Pfad: `HARNOLD_CLAUDE_PATH`.
-- Log: `~/Library/Logs/com.harnold.desktop/core.log`
+- Log: `~/Library/Logs/com.harnold.desktop/core.log` (Windows: `%LOCALAPPDATA%\com.harnold.desktop\logs\core.log`)
+- Windows: Installer pro Nutzer (keine Admin-Rechte), unsigniert – SmartScreen warnt beim ersten Start („Weitere Informationen → Trotzdem ausführen“). Terminal = PowerShell, Agent-Shell (nativer Agent) = cmd.exe. Claude Code unter Windows braucht Git for Windows.
 - Signiert und notarisiert: Releases signieren mit Developer ID und notarisieren die App (Zugangsdaten aus `~/.tauri/harnold-notary.env`), damit andere Macs ohne Gatekeeper-Warnung starten.
 - Auto-Update: Die App prüft 15 s nach dem Start und dann alle 6 h `releases/latest/download/latest.json` dieses Repos, fragt und startet nach der Installation neu. Updates sind mit dem Updater-Key signiert (`~/.tauri/harnold.key`, nicht im Repo, nicht verlieren).
 
-Release (baut, signiert, legt GitHub-Release mit `.dmg`, Update-Archiv und `latest.json` an):
+Release über GitHub Actions (`.github/workflows/desktop-release.yml`): baut macOS und Windows, legt ein GitHub-Release mit `.dmg`, macOS-Update-Archiv, Windows-Installer und gemeinsamem `latest.json` an:
 
 ```bash
-pnpm --filter @harnold/desktop release 0.2.0 "Was ist neu"
+gh workflow run desktop-release.yml -f version=0.2.0 -f notes="Was ist neu"
+# nur bauen (Installer als Artefakte des Laufs): zusätzlich -f publish=false
 ```
+
+Bausteine: `node apps/desktop/scripts/release.ts version|build|publish …` (siehe Kopf der Datei).
 
 ## Konfiguration (env)
 

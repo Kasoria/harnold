@@ -8,6 +8,7 @@ import { config } from "./config.ts";
 import { importFolderName, importResultFileName, importUploadFileName, supportedArchiveFormat, type ImportManifest, type ImportResult } from "./import-apply.ts";
 import { addRange, missingRanges, type ByteRange, type UploadStatus } from "./archive-transfer.ts";
 import { t } from "./i18n.ts";
+import { tarExecutable } from "./platform.ts";
 
 const run = promisify(execFile);
 /** Kept compatible with 0.19 desktop apps (they upload one piece after the other); newer abilities are listed. */
@@ -115,9 +116,9 @@ async function unpackArchive(): Promise<string | null> {
   fs.mkdirSync(stagedDirectory(), { recursive: true });
   const outputLimit = { maxBuffer: 256 * 1024 * 1024 };
   // Refuse anything that would be written outside the staging folder.
-  const { stdout } = await run("tar", ["-tzf", archivePath()], outputLimit);
+  const { stdout } = await run(tarExecutable(), ["-tzf", archivePath()], outputLimit);
   if (stdout.split("\n").some((entry) => path.isAbsolute(entry) || entry.split("/").includes(".."))) return t("Ungültiges Archiv");
-  await run("tar", ["-xzf", archivePath(), "-C", stagedDirectory(), "--no-same-owner"], outputLimit);
+  await run(tarExecutable(), ["-xzf", archivePath(), "-C", stagedDirectory(), "--no-same-owner"], outputLimit);
   let manifest: ImportManifest;
   try {
     manifest = JSON.parse(fs.readFileSync(path.join(stagedDirectory(), "manifest.json"), "utf8")) as ImportManifest;

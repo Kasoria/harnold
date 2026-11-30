@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertAllowedHttpUrl } from "./network-guard.ts";
+import { isWindows } from "./platform.ts";
 
 /**
  * Account types an environment can hold. Each maps its fields onto the env vars the provider's CLI/SDK reads,
@@ -29,7 +30,8 @@ const record = (body: unknown) => (body && typeof body === "object" ? (body as R
 
 const runCommand = (command: string, args: string[]) =>
   new Promise<string | null>((resolve) => {
-    execFile(command, args, { timeout: 8_000 }, (runError, standardOutput) => resolve(runError ? null : standardOutput.trim() || null));
+    // Windows: CLIs like gcloud are .cmd files that only start through the shell (fixed arguments, nothing user-supplied).
+    execFile(command, args, { timeout: 8_000, shell: isWindows, windowsHide: true }, (runError, standardOutput) => resolve(runError ? null : standardOutput.trim() || null));
   });
 
 const readFirstFile = (candidatePaths: string[]): string | null => {

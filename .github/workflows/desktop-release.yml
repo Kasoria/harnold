@@ -1,5 +1,7 @@
-# Baut, signiert und notarisiert die macOS-App und veröffentlicht sie als GitHub Release (Auto-Update der Desktop-App).
+# Baut die Desktop-App für macOS (signiert, notarisiert) und Windows (NSIS-Installer, unsigniert) und veröffentlicht
+# beide als ein GitHub Release mit gemeinsamem latest.json (Auto-Update der Desktop-App).
 # Start (z. B. vom Server aus): gh workflow run desktop-release.yml -f version=0.20.1 -f notes="Was ist neu"
+# Nur bauen, nichts veröffentlichen (Installer liegen dann als Artefakte am Lauf): zusätzlich -f publish=false
 # Danach wird das Server-Image gebaut (docker-image.yml). Benötigte Secrets: siehe DEPLOY.md → „Release aus der Cloud“.
 name: Desktop-Release
 
@@ -13,6 +15,11 @@ on:
         description: "Release-Notes (kurz, Deutsch)"
         required: false
         default: ""
+      publish:
+        description: "Veröffentlichen (false = nur bauen, Installer als Artefakte)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -21,7 +28,7 @@ permissions:
 concurrency: desktop-release
 
 jobs:
-  release:
+  build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +41,9 @@ jobs:
         with:
           node-version: 26.13.1
       - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
       - run: pnpm install --frozen-lockfile
 
       # Developer-ID-Zertifikat in einen temporären Schlüsselbund, damit signing.ts es per `security find-identity` findet.
@@ -60,21 +70,82 @@ jobs:
           echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary-key.p8"
           echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/notary-key.p8" >> "$GITHUB_ENV"
 
-      - name: Release bauen und veröffentlichen
+      - name: macOS-App bauen
         env:
-          GH_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           RELEASE_VERSION: ${{ inputs.version }}
+        run: pnpm --filter @harnold/desktop release build "$RELEASE_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harnold-macos
+          path: apps/desktop/src-tauri/target/release/bundle/release/
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - run: pnpm install --frozen-lockfile
+
+      - name: Windows-Installer bauen
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: pnpm --filter @harnold/desktop release build "$RELEASE_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harnold-windows
+          path: apps/desktop/src-tauri/target/release/bundle/release/
+          if-no-files-found: error
+
+  publish:
+    needs: [build-macos, build-windows]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release
+
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_NOTES: ${{ inputs.notes }}
-        run: pnpm --filter @harnold/desktop release "$RELEASE_VERSION" "$RELEASE_NOTES"
+        run: node apps/desktop/scripts/release.ts publish "$RELEASE_VERSION" "$RELEASE_NOTES" "$RUNNER_TEMP/release/harnold-macos" "$RUNNER_TEMP/release/harnold-windows"
 
       - name: Versions-Commit
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          node apps/desktop/scripts/release.ts version "$RELEASE_VERSION"
           git config user.name "Christian Wenterodt"
           git config user.email "kontakt@kasoria.com"
           git add -A apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/Cargo.lock

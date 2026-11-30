@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { config } from "./config.ts";
 import { eventHub } from "./events.ts";
 import { t } from "./i18n.ts";
+import { isWindows, tarExecutable } from "./platform.ts";
 
 /**
  * Agent programs (e.g. Claude Code) that Harnold drives. Never shipped with the desktop app:
@@ -56,7 +57,7 @@ const claudeSdkDirectory = () => path.dirname(createRequire(import.meta.url).res
 const claudeSdkPackage = (): { version: string; claudeCodeVersion: string } =>
   JSON.parse(fs.readFileSync(path.join(claudeSdkDirectory(), "package.json"), "utf8"));
 const codexSdkVersion = (): string => JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.resolve("@openai/codex-sdk"))), "../package.json"), "utf8")).version;
-const executableSuffix = process.platform === "win32" ? ".exe" : "";
+const executableSuffix = isWindows ? ".exe" : "";
 
 function claudePlatformPackage(): string {
   const isMusl = process.platform === "linux" && !(process.report?.getReport() as { header?: { glibcVersionRuntime?: string } })?.header?.glibcVersionRuntime;
@@ -82,7 +83,7 @@ const runtimeDefinitions: Record<AgentRuntimeId, RuntimeDefinition> = {
       }
     },
     downloadPackage: () => ({ packageName: claudePlatformPackage(), version: claudeSdkPackage().version, pathInArchive: `package/claude${executableSuffix}` }),
-    installHint: "curl -fsSL https://claude.ai/install.sh | bash",
+    installHint: isWindows ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash",
     installUrl: "https://docs.claude.com/en/docs/claude-code/setup",
     updateHint: "claude update",
   },
@@ -128,6 +129,18 @@ function downloadedExecutable(runtimeId: AgentRuntimeId): string | null {
   return fs.existsSync(executablePath) ? executablePath : null;
 }
 
+/** Windows: npm installs Codex as codex.cmd (not startable without a shell); the real codex.exe sits in the package. */
+function windowsNpmCodexCandidates(): string[] {
+  if (!isWindows || !process.env.APPDATA) return [];
+  const packageDirectory = path.join(process.env.APPDATA, "npm", "node_modules", "@openai", "codex");
+  const targetTriple = process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+  const platformPackageDirectory = path.join(packageDirectory, "node_modules", "@openai", process.arch === "arm64" ? "codex-win32-arm64" : "codex-win32-x64");
+  return [packageDirectory, platformPackageDirectory].flatMap((directory) => [
+    path.join(directory, "vendor", targetTriple, "bin", "codex.exe"),
+    path.join(directory, "vendor", targetTriple, "codex", "codex.exe"),
+  ]);
+}
+
 /** Executables with this name on PATH plus the usual install folders (GUI apps often get a short PATH). */
 function systemCandidates(executableName: string): string[] {
   const homeDirectory = os.homedir();
@@ -139,6 +152,7 @@ function systemCandidates(executableName: string): string[] {
     "/usr/local/bin",
   ].filter(Boolean);
   const candidatePaths = searchDirectories.map((directory) => path.join(directory, `${executableName}${executableSuffix}`));
+  if (executableName === "codex") candidatePaths.push(...windowsNpmCodexCandidates());
   return [...new Set(candidatePaths)].filter((candidatePath) => {
     try {
       fs.accessSync(candidatePath, fs.constants.X_OK);
@@ -217,7 +231,7 @@ async function downloadRuntime(runtimeId: AgentRuntimeId, downloadState: Downloa
     if (archiveHash.digest("base64") !== expectedHash) throw new Error(t("Prüfsumme stimmt nicht – Download verworfen"));
 
     await new Promise<void>((resolve, reject) =>
-      execFile("tar", ["-xzf", archivePath, "-C", workDirectory, pathInArchive], (extractError) => (extractError ? reject(extractError) : resolve())),
+      execFile(tarExecutable(), ["-xzf", archivePath, "-C", workDirectory, pathInArchive], (extractError) => (extractError ? reject(extractError) : resolve())),
     );
     const versionDirectory = path.join(runtimeDirectory, version);
     fs.rmSync(versionDirectory, { recursive: true, force: true });

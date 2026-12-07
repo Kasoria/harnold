@@ -1120,4 +1120,8 @@ export const englishTexts: Record<string, string> = {
   "Keine offenen Anfragen": "No open requests",
   "Diese Anfrage brauchst du im Chat zu beantworten.": "This request has to be answered in the chat.",
   "Chat öffnen": "Open chat",
+  "Abmelden?": "Sign out?",
+  "Harnold löscht die Anmeldung für „{0}“.": "Harnold removes the sign-in for “{0}”.",
+  "Melde dich im geöffneten Fenster an. Danach verbindet sich Harnold automatisch.": "Sign in in the window that opened. Harnold then connects automatically.",
+  "Anmeldeseite öffnen": "Open sign-in page",
 };

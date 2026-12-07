@@ -224,6 +224,10 @@ export const api = {
   updateMcpServer: (serverId: string, serverInput: McpServerInput) => request<McpServer>("PUT", `/api/mcp-servers/${serverId}`, serverInput),
   deleteMcpServer: (serverId: string) => request<{ ok: true }>("DELETE", `/api/mcp-servers/${serverId}`),
   testMcpServer: (serverId: string) => request<McpServerTestResult>("POST", `/api/mcp-servers/${serverId}/test`),
+  /** Browser sign-in; `authorizationUrl` null = already signed in again (refresh). */
+  startMcpServerOAuth: (serverId: string) =>
+    request<{ authorizationUrl: string | null }>("POST", `/api/mcp-servers/${serverId}/oauth`, { callbackBase: coreBaseUrl ? new URL(coreBaseUrl).origin : window.location.origin }),
+  disconnectMcpServerOAuth: (serverId: string) => request<{ ok: true }>("DELETE", `/api/mcp-servers/${serverId}/oauth`),
   listSkills: (projectId: string | null) => request<Skill[]>("GET", `/api/skills?projectId=${encodeURIComponent(projectId ?? "")}`),
   createSkill: (skillInput: { scope: SkillScope; projectId: string | null; name: string; description: string; instructions: string }) =>
     request<{ ok: true }>("POST", "/api/skills", skillInput),

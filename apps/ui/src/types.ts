@@ -352,13 +352,15 @@ export type McpServerInput = {
   autoAllow: boolean;
   enabled: boolean;
 };
-export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name: string; description: string }[]; error?: string };
+export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name: string; description: string }[]; error?: string; needsAuth?: boolean };
 export type McpServer = Omit<McpServerInput, "env" | "headers"> & {
   id: string;
   createdAt: number;
   envKeys: string[];
   headerKeys: string[];
   lastTest: McpServerTestResult | null;
+  /** OAuth sign-in (HTTP/SSE servers). */
+  oauth: { connected: boolean; expiresAt: number | null };
 };
 export type SkillScope = "user" | "project";
 export type Skill = { name: string; description: string; scope: SkillScope; path: string; enabled: boolean };

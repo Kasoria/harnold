@@ -25,9 +25,9 @@ const toStringEnvironment = (environment: NodeJS.ProcessEnv): Record<string, str
   Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 
 /** User-configured MCP servers in Codex's config format (stdio and streamable HTTP only). */
-function userMcpServers(input: TurnInput): Record<string, Record<string, unknown>> {
+async function userMcpServers(input: TurnInput): Promise<Record<string, Record<string, unknown>>> {
   const servers: Record<string, Record<string, unknown>> = {};
-  for (const [serverName, serverConfig] of Object.entries(agentIntegrationOptions(input.project).mcpServers)) {
+  for (const [serverName, serverConfig] of Object.entries((await agentIntegrationOptions(input.project)).mcpServers)) {
     if (serverConfig.type === "stdio" || serverConfig.type === undefined) {
       servers[serverName] = { command: serverConfig.command, args: serverConfig.args ?? [], ...(serverConfig.env ? { env: serverConfig.env } : {}) };
     } else if (serverConfig.type === "http") {
@@ -106,7 +106,7 @@ export const codexBackend: AgentBackend = {
       config: ({
         developer_instructions: input.systemPromptAppend,
         mcp_servers: {
-          ...userMcpServers(input),
+          ...(await userMcpServers(input)),
           ...Object.fromEntries(Object.entries(harnoldServers.servers).map(([serverName, url]) => [serverName, { url }])),
         },
       } as unknown) as NonNullable<ConstructorParameters<typeof Codex>[0]>["config"],

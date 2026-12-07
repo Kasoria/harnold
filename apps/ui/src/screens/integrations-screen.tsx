@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Loader2, Plug, Plus, Trash2, X } from "lucide-react";
+import { Check, KeyRound, Loader2, Plug, Plus, Trash2, X } from "lucide-react";
 import { DetailPane, EmptyState, ListRow, MasterDetail, ScreenLayout } from "./screen-layout";
 import { api } from "@/api";
 import type { ExternalMcpServer, McpServer, McpServerInput, McpTransport, Project, Skill, SkillScope } from "@/types";
@@ -271,12 +271,43 @@ const skillKeyOf = (skill: Skill) => `${skill.scope}:${skill.path}`;
 
 function McpServerDetail(props: { server: McpServer; project: Project | null; onDone: (savedServerId: string | null) => void; onError: (unknownError: unknown) => void }) {
   const [testing, setTesting] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [signInUrl, setSignInUrl] = useState<string | null>(null);
   const server = props.server;
+  const isRemote = server.transport !== "stdio";
 
   const runTest = async () => {
     setTesting(true);
     await api.testMcpServer(server.id).catch(props.onError);
     setTesting(false);
+  };
+
+  // The sign-in finishes in the browser; the Core then reports integrations_changed (list reloads).
+  useEffect(() => {
+    if (server.oauth.connected) setConnecting(false);
+  }, [server.oauth.connected]);
+
+  const connect = async () => {
+    setConnecting(true);
+    setSignInUrl(null);
+    try {
+      const { authorizationUrl } = await api.startMcpServerOAuth(server.id);
+      if (!authorizationUrl) {
+        setConnecting(false);
+        return;
+      }
+      setSignInUrl(authorizationUrl);
+      // Desktop app: opens in the system browser. If a browser blocks the popup, the link below remains.
+      window.open(authorizationUrl, "_blank", "noopener");
+    } catch (connectError) {
+      setConnecting(false);
+      props.onError(connectError);
+    }
+  };
+
+  const disconnect = async () => {
+    if (!(await confirmAction({ title: t("Abmelden?"), description: t("Harnold löscht die Anmeldung für „{0}“.", server.name), confirmLabel: t("Abmelden"), destructive: true }))) return;
+    await api.disconnectMcpServerOAuth(server.id).catch(props.onError);
   };
 
   return (
@@ -287,11 +318,37 @@ function McpServerDetail(props: { server: McpServer; project: Project | null; on
         <span className="font-mono text-[11.5px]">{server.transport === "stdio" ? joinCommandLine([server.command, ...server.args]) : server.url}</span>
       }
       actions={
-        <Button size="sm" variant="secondary" disabled={testing} onClick={() => void runTest()}>
-          {testing ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />} {t("Testen")}
-        </Button>
+        <div className="flex items-center gap-2">
+          {isRemote && !server.oauth.connected && (
+            <Button size="sm" variant={server.lastTest?.needsAuth ? "default" : "secondary"} disabled={connecting && !signInUrl} onClick={() => void connect()}>
+              {connecting ? <Loader2 className="size-3.5 animate-spin" /> : <KeyRound className="size-3.5" />} {t("Verbinden")}
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" disabled={testing} onClick={() => void runTest()}>
+            {testing ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />} {t("Testen")}
+          </Button>
+        </div>
       }
     >
+      {isRemote && server.oauth.connected && (
+        <div className="mb-3 flex items-center gap-2 text-[12.5px]">
+          <KeyRound className="size-3.5 text-muted-foreground" />
+          <span>{t("Angemeldet")}</span>
+          <Button size="sm" variant="ghost" className="ml-auto h-7 text-[12px] text-muted-foreground" onClick={() => void disconnect()}>
+            {t("Abmelden")}
+          </Button>
+        </div>
+      )}
+      {connecting && (
+        <p className="mb-3 text-[12px] text-muted-foreground">
+          {t("Melde dich im geöffneten Fenster an. Danach verbindet sich Harnold automatisch.")}{" "}
+          {signInUrl && (
+            <a className="underline underline-offset-2" href={signInUrl} target="_blank" rel="noopener noreferrer">
+              {t("Anmeldeseite öffnen")}
+            </a>
+          )}
+        </p>
+      )}
       {server.lastTest && (
         <div className="mb-5 animate-in rounded-xl border p-3 fade-in duration-200">
           <div className="flex items-center gap-2 text-[12.5px]">
@@ -383,7 +440,7 @@ function McpServersView(props: { project: Project | null; selectedItemId: string
   const selectedServer = visibleServers.find((server) => server.id === props.selectedItemId) ?? null;
 
   const toggleEnabled = async (server: McpServer, enabled: boolean) => {
-    const { id: _id, createdAt: _createdAt, envKeys, headerKeys, lastTest: _lastTest, ...serverInput } = server;
+    const { id: _id, createdAt: _createdAt, envKeys, headerKeys, lastTest: _lastTest, oauth: _oauth, ...serverInput } = server;
     const keepStored = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, ""]));
     await api.updateMcpServer(server.id, { ...serverInput, enabled, env: keepStored(envKeys), headers: keepStored(headerKeys) }).catch(props.onError);
   };

@@ -9,12 +9,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { database, projectStore, type Project } from "./db.ts";
 import { decryptSecret, encryptSecret } from "./secrets.ts";
 import { eventHub } from "./events.ts";
 import { settingsStore } from "./settings.ts";
 import { t } from "./i18n.ts";
+import { mcpOAuth, type McpOAuthStatus } from "./mcp-oauth.ts";
 
 // ---------------------------------------------------------------- MCP servers
 
@@ -34,6 +36,9 @@ database.exec(`
     created_at INTEGER NOT NULL
   );
 `);
+
+const mcpServerColumns = new Set((database.prepare("PRAGMA table_info(mcp_servers)").all() as { name: string }[]).map((column) => column.name));
+if (!mcpServerColumns.has("oauth")) database.exec("ALTER TABLE mcp_servers ADD COLUMN oauth TEXT NOT NULL DEFAULT ''");
 
 const reservedServerNames = new Set(["harnold", "harnold_memory", "harnold_media"]);
 
@@ -63,10 +68,11 @@ export type McpServer = Omit<McpServerInput, "env" | "headers"> & {
   createdAt: number;
 };
 
-export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name: string; description: string }[]; error?: string };
+/** `needsAuth`: the server wants a sign-in (HTTP 401) – the UI then offers "Verbinden". */
+export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name: string; description: string }[]; error?: string; needsAuth?: boolean };
 
 /** Client-facing: secret values replaced by their keys only. */
-export type PublicMcpServer = Omit<McpServer, "env" | "headers"> & { envKeys: string[]; headerKeys: string[]; lastTest: McpServerTestResult | null };
+export type PublicMcpServer = Omit<McpServer, "env" | "headers"> & { envKeys: string[]; headerKeys: string[]; lastTest: McpServerTestResult | null; oauth: McpOAuthStatus };
 
 type Row = Record<string, unknown>;
 type StoredSecrets = { env: Record<string, string>; headers: Record<string, string> };
@@ -94,7 +100,7 @@ const lastTestResults = new Map<string, McpServerTestResult>();
 
 export function toPublicMcpServer(server: McpServer): PublicMcpServer {
   const { env, headers, ...rest } = server;
-  return { ...rest, envKeys: Object.keys(env), headerKeys: Object.keys(headers), lastTest: lastTestResults.get(server.id) ?? null };
+  return { ...rest, envKeys: Object.keys(env), headerKeys: Object.keys(headers), lastTest: lastTestResults.get(server.id) ?? null, oauth: mcpOAuth.status(server.id) };
 }
 
 /** Keeps stored values for keys submitted empty; drops keys no longer listed. */
@@ -160,6 +166,8 @@ export const mcpServerStore = {
         serverInput.enabled ? 1 : 0,
         existingServer?.createdAt ?? Date.now(),
       );
+    // Tokens belong to one server address.
+    if (existingServer && (existingServer.url !== serverInput.url.trim() || existingServer.transport !== serverInput.transport)) mcpOAuth.disconnect(id);
     lastTestResults.delete(id);
     eventHub.publish({ type: "integrations_changed" });
     return mcpServerStore.get(id)!;
@@ -184,16 +192,23 @@ export const mcpServerStore = {
   },
 };
 
-function toAgentConfig(server: McpServer): McpServerConfig {
+/** Remote servers get the OAuth sign-in as `Authorization` header; a header set by hand wins. */
+async function remoteHeaders(server: McpServer): Promise<Record<string, string>> {
+  const accessToken = await mcpOAuth.accessToken(server);
+  const hasManualAuthorization = Object.keys(server.headers).some((headerName) => headerName.toLowerCase() === "authorization");
+  return accessToken && !hasManualAuthorization ? { Authorization: `Bearer ${accessToken}`, ...server.headers } : server.headers;
+}
+
+async function toAgentConfig(server: McpServer): Promise<McpServerConfig> {
   if (server.transport === "stdio") return { type: "stdio", command: server.command, args: server.args, env: server.env };
-  return { type: server.transport, url: server.url, headers: server.headers };
+  return { type: server.transport, url: server.url, headers: await remoteHeaders(server) };
 }
 
 /** Options fragment for `query()`: MCP servers and the tools allowed without asking. */
-export function agentIntegrationOptions(project: Project): { mcpServers: Record<string, McpServerConfig>; allowedTools: string[]; skills: string[] | "all" } {
+export async function agentIntegrationOptions(project: Project): Promise<{ mcpServers: Record<string, McpServerConfig>; allowedTools: string[]; skills: string[] | "all" }> {
   const activeServers = mcpServerStore.activeFor(project.id);
   return {
-    mcpServers: Object.fromEntries(activeServers.map((server) => [server.name, toAgentConfig(server)])),
+    mcpServers: Object.fromEntries(await Promise.all(activeServers.map(async (server) => [server.name, await toAgentConfig(server)] as const))),
     allowedTools: activeServers.filter((server) => server.autoAllow).map((server) => `mcp__${server.name}`),
     skills: skillOptionFor(project),
   };
@@ -213,7 +228,7 @@ export async function testMcpServer(server: McpServer): Promise<McpServerTestRes
       stderr: "pipe",
     });
   } else {
-    const requestInit = { headers: server.headers };
+    const requestInit = { headers: await remoteHeaders(server) };
     transport = server.transport === "http" ? new StreamableHTTPClientTransport(new URL(server.url), { requestInit }) : new SSEClientTransport(new URL(server.url), { requestInit });
   }
   const client = new Client({ name: "harnold", version: "0.1.0" });
@@ -231,7 +246,15 @@ export async function testMcpServer(server: McpServer): Promise<McpServerTestRes
       tools: toolList.tools.map((listedTool) => ({ name: listedTool.name, description: (listedTool.description ?? "").split("\n")[0].slice(0, 200) })),
     };
   } catch (testError) {
-    testResult = { ok: false, testedAt: Date.now(), tools: [], error: testError instanceof Error ? testError.message : String(testError) };
+    const errorMessage = testError instanceof Error ? testError.message : String(testError);
+    const needsAuth = server.transport !== "stdio" && (testError instanceof UnauthorizedError || (testError as { code?: unknown }).code === 401 || /\b401\b|unauthori[sz]ed|invalid_token/i.test(errorMessage));
+    testResult = {
+      ok: false,
+      testedAt: Date.now(),
+      tools: [],
+      error: needsAuth ? t("Der Server verlangt eine Anmeldung. Klicke auf „Verbinden“.") : errorMessage,
+      needsAuth,
+    };
   } finally {
     clearTimeout(timeoutTimer);
     await client.close().catch(() => undefined);

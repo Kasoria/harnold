@@ -191,4 +191,10 @@ export const englishTexts: Record<string, string> = {
   "Übernommen aus Chat „{0}“": "Merged from chat “{0}”",
   "Anmeldung abgelaufen – den Agent einmal kurz benutzen oder neu anmelden": "Login expired – use the agent briefly or sign in again",
   "Limits nicht abrufbar ({0})": "Limits unavailable ({0})",
+  "Anmeldung abgelaufen – bitte erneut verbinden": "Sign-in expired – please connect again",
+  "Anmeldung nur für HTTP/SSE-Server": "Sign-in only for HTTP/SSE servers",
+  "Verbunden": "Connected",
+  "Anmeldung fehlgeschlagen": "Sign-in failed",
+  "„{0}“ ist mit Harnold verbunden. Du kannst dieses Fenster schließen.": "“{0}” is connected to Harnold. You can close this window.",
+  "Der Server verlangt eine Anmeldung. Klicke auf „Verbinden“.": "The server requires a sign-in. Click “Connect”.",
 };

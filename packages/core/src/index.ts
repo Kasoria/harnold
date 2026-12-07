@@ -49,6 +49,7 @@ import { agentModelSettings, claudeAuth, claudeProfileForEnvironment, claudeSett
 import { agentRuntimes } from "./agent-runtimes.ts";
 import { teamAgentInputSchema, teamStore } from "./agents.ts";
 import { generateImages, imageConfig, imageRequestSchema, imageSecretKeys, imageSettingsSchema } from "./image-generation.ts";
+import { mcpOAuth, oauthCallbackPage } from "./mcp-oauth.ts";
 import { mcpServerInputSchema, mcpServerStore, skillStore, testMcpServer, toPublicMcpServer } from "./integrations.ts";
 import { memoryConfig, memoryIndex, memoryNotes, memorySettingsSchema, startMemory } from "./memory.ts";
 import { deleteExpiredQuickChats, quickChatProject, quickChatSettings, startQuickChatCleanup } from "./quick-chats.ts";
@@ -117,6 +118,8 @@ const isDesktopAppOrigin = (origin: string): boolean => {
   return hostname !== null && isLoopbackHostname(hostname);
 };
 
+const mcpOAuthCallbackPath = "/oauth/mcp/callback";
+
 app.use("*", cors({
   origin: (origin) => (isDesktopAppOrigin(origin) ? origin : null),
   allowHeaders: ["authorization", "content-type", "x-harnold-language"],
@@ -143,6 +146,8 @@ function isTrustedBrowserRequest(context: { req: { header: (name: string) => str
 }
 
 app.use("*", async (context, next) => {
+  // The OAuth provider redirects the browser here (cross-site by design); the one-time state is the secret.
+  if (context.req.method === "GET" && context.req.path === mcpOAuthCallbackPath) return next();
   if (!isTrustedBrowserRequest(context)) return context.json({ error: t("Nicht autorisiert") }, 403);
   await next();
 });
@@ -1278,6 +1283,36 @@ app.post("/api/mcp-servers/:serverId/test", async (context) => {
   const server = mcpServerStore.get(context.req.param("serverId"));
   if (!server) throw new Error(t("Server nicht gefunden"));
   return context.json(await testMcpServer(server));
+});
+
+/** Starts the OAuth sign-in; `callbackBase` is the Core address as the user's browser reaches it. */
+app.post("/api/mcp-servers/:serverId/oauth", async (context) => {
+  const server = mcpServerStore.get(context.req.param("serverId"));
+  if (!server) throw new Error(t("Server nicht gefunden"));
+  const body = z.object({ callbackBase: z.string().regex(/^https?:\/\/[^/]+$/) }).parse(await context.req.json());
+  return context.json(await mcpOAuth.start(server, `${body.callbackBase}${mcpOAuthCallbackPath}`));
+});
+
+app.delete("/api/mcp-servers/:serverId/oauth", (context) => {
+  mcpOAuth.disconnect(context.req.param("serverId"));
+  return context.json({ ok: true });
+});
+
+app.get(mcpOAuthCallbackPath, async (context) => {
+  const serverId = mcpOAuth.consumeState(context.req.query("state") ?? "");
+  const server = serverId ? mcpServerStore.get(serverId) : undefined;
+  const providerError = context.req.query("error_description") ?? context.req.query("error");
+  const authorizationCode = context.req.query("code");
+  if (!server || providerError || !authorizationCode) {
+    return context.html(oauthCallbackPage(false, providerError ?? t("Anmeldung abgelaufen – bitte erneut verbinden")), 400);
+  }
+  try {
+    await mcpOAuth.complete(server, authorizationCode);
+    await testMcpServer(server);
+    return context.html(oauthCallbackPage(true, t("„{0}“ ist mit Harnold verbunden. Du kannst dieses Fenster schließen.", server.name)));
+  } catch (callbackError) {
+    return context.html(oauthCallbackPage(false, callbackError instanceof Error ? callbackError.message : String(callbackError)), 400);
+  }
 });
 
 const skillScopeSchema = z.enum(["user", "project"]);

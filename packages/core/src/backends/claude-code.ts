@@ -183,7 +183,7 @@ function* eventsFor(projectId: string, agentMessage: SDKMessage, turnTracking: T
 /** Options a turn and a context check of this session share (same tools, prompt and model, so the numbers match). */
 async function sharedAgentOptions(context: TurnContext): Promise<Options> {
   const { project, sessionId, permissionMode } = context;
-  const integrationOptions = agentIntegrationOptions(project);
+  const integrationOptions = await agentIntegrationOptions(project);
   const pluginOptions = agentPluginOptions();
   const projectEnvironment = environmentStore.forProject(project.id);
   // A getter: the process outlives the turn and may switch modes live.

@@ -27,7 +27,7 @@ export async function connectMcpTools(project: Project, sessionId: string, permi
   const tools: McpToolHandle[] = [];
   const warnings: string[] = [];
   const usedApiNames = new Set<string>();
-  const integrations = agentIntegrationOptions(project);
+  const integrations = await agentIntegrationOptions(project);
 
   const register = async (serverName: string, client: Client, autoAllowServer: boolean) => {
     const listed = await client.listTools();

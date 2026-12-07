@@ -47,11 +47,15 @@ function writeStored(serverId: string, stored: StoredOAuth | null): void {
 class StoredOAuthProvider implements OAuthClientProvider {
   authorizationUrl: URL | null = null;
 
-  constructor(
-    private readonly serverId: string,
-    private readonly stored: StoredOAuth,
-    private readonly stateValue?: string,
-  ) {}
+  private readonly serverId: string;
+  private readonly stored: StoredOAuth;
+  private readonly stateValue?: string;
+
+  constructor(serverId: string, stored: StoredOAuth, stateValue?: string) {
+    this.serverId = serverId;
+    this.stored = stored;
+    this.stateValue = stateValue;
+  }
 
   private persist(): void {
     writeStored(this.serverId, this.stored);

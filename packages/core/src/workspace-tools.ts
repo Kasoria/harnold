@@ -8,7 +8,7 @@ import { eventHub } from "./events.ts";
 import { designSystemStore, virtualDesignSystemsPrefix, type DesignSystemDetail, type DesignSystemLinkTarget } from "./design-system.ts";
 import { nextRunOf, runTask, scheduleTask, taskStore, unscheduleTask } from "./tasks.ts";
 import { channelStore } from "./channels/store.ts";
-import { mcpServerStore, skillStore } from "./integrations.ts";
+import { mcpServerStore, skillStore, type McpServer } from "./integrations.ts";
 import { claudeAuth } from "./claude-auth.ts";
 import { voiceConfig } from "./voice.ts";
 import { imageConfig } from "./image-generation.ts";
@@ -146,6 +146,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
                   `  Git: ${[environment.gitName, environment.gitEmail].filter(Boolean).join(" ") || "–"}`,
                   `  KI: ${({ inherit: "wie Einstellungen", subscription: "eigenes Claude-Konto", apiKey: "eigener API-Key", "backend:codex": "Codex", "backend:native": "Harnold-Agent" } as Record<string, string>)[environment.claudeMode] ?? "eigener Anbieter"} · Modell ${environment.model || "Standard"}`,
                   `  Variablen: ${environment.variables.map((variable) => variable.key).join(", ") || "keine"}`,
+                  `  MCP-Server: ${mcpServerStore.list().filter((server) => server.scope === "environment" && server.environmentId === environment.id).map((server) => `${server.name} (${server.enabled ? "aktiv" : "aus"}, id ${server.id})`).join(", ") || "keine"}`,
                   `  Projekte: ${environment.projectIds.map((projectId) => projectStore.get(projectId)?.name ?? projectId).join(", ") || "keine"}`,
                 ].join("\n"),
               )
@@ -533,7 +534,16 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         "Listet MCP-Server, Skills und E-Mail-Postfächer (mit Status).",
         {},
         safely(() => {
-          const serverLines = mcpServerStore.list().map((server) => `MCP ${server.name} – ${server.transport} – ${server.enabled ? "aktiv" : "aus"}${server.projectId ? " – nur Projekt" : ""}`);
+          const activeServerIds = new Set(mcpServerStore.activeFor(project.id).map((server) => server.id));
+          const scopeLabel = (server: McpServer) =>
+            server.scope === "project"
+              ? `nur Projekt ${projectStore.get(server.projectId ?? "")?.name ?? "?"}`
+              : server.scope === "environment"
+                ? `Umgebung ${environmentStore.list().find((environment) => environment.id === server.environmentId)?.name ?? "?"}`
+                : "alle Projekte";
+          const serverLines = mcpServerStore
+            .list()
+            .map((server) => `MCP ${server.name} (id ${server.id}) – ${server.transport} – ${scopeLabel(server)} – ${server.enabled ? "aktiv" : "aus"}${activeServerIds.has(server.id) ? " – in diesem Projekt aktiv" : ""}`);
           const skillLines = skillStore.list(project).map((skill) => `Skill ${skill.name} (${skill.scope}) – ${skill.enabled ? "aktiv" : "aus"} – ${skill.description}`);
           const mailLines = mailInboxStore.list().map((inbox) => `Postfach ${inbox.name} – Agent ${inbox.agentId ? (teamStore.get(inbox.agentId)?.name ?? "?") : "Standard"} – ${mailAutonomyLabels[inbox.autonomy]} – ${inbox.enabled ? "aktiv" : "aus"}`);
           return textResult([...serverLines, ...skillLines, ...mailLines].join("\n") || "Keine Integrationen.");

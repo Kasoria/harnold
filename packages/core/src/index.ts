@@ -1085,6 +1085,7 @@ app.patch("/api/environments/:environmentId", async (context) => {
 app.delete("/api/environments/:environmentId", (context) => {
   for (const agent of teamStore.list().filter((candidate) => candidate.environmentId === context.req.param("environmentId"))) teamStore.remove(agent.id);
   environmentStore.remove(context.req.param("environmentId"));
+  mcpServerStore.removeForEnvironment(context.req.param("environmentId"));
   folderStore.removeOwner("environment", context.req.param("environmentId"));
   return context.json({ ok: true });
 });

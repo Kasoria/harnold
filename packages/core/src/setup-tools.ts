@@ -208,11 +208,12 @@ export function createSetupTools(project: Project, safely: Safely) {
     // ------------------------------------------------------------ Integrations
     tool(
       "mcp_server_save",
-      "Legt einen MCP-Server an oder ändert ihn (serverId). stdio: command + args; http/sse: url. env/headers sind geheim.",
+      "Legt einen MCP-Server an oder ändert ihn (serverId). stdio: command + args; http/sse: url. env/headers sind geheim. scope: workspace = alle Projekte, environment = alle Projekte einer Umgebung (environmentId, Standard: Umgebung dieses Projekts), project = nur dieses Projekt. Bei gleichem Namen gilt Projekt vor Umgebung vor Workspace. In env/headers/args/url füllt ${NAME} beim Start den Wert einer Variable/eines Kontos der Umgebung des Projekts ein (z. B. Authorization: \"Bearer ${STRIPE_API_KEY}\") – so wird kein Key in die Konfiguration kopiert.",
       {
         serverId: z.string().optional(),
         name: z.string(),
-        scope: z.enum(["workspace", "project"]).default("workspace"),
+        scope: z.enum(["workspace", "environment", "project"]).default("workspace"),
+        environmentId: z.string().optional(),
         transport: z.enum(["stdio", "http", "sse"]),
         command: z.string().default(""),
         args: z.array(z.string()).default([]),
@@ -222,8 +223,10 @@ export function createSetupTools(project: Project, safely: Safely) {
         autoAllow: z.boolean().default(false),
         enabled: z.boolean().default(true),
       },
-      safely(({ serverId, ...serverFields }) => {
-        const serverInput = mcpServerInputSchema.parse({ ...serverFields, projectId: serverFields.scope === "project" ? project.id : null });
+      safely(({ serverId, environmentId, ...serverFields }) => {
+        const targetEnvironmentId = serverFields.scope === "environment" ? (environmentId ?? environmentStore.environmentIdForProject(project.id)) : null;
+        if (serverFields.scope === "environment" && !targetEnvironmentId) throw new Error(t("Dieses Projekt gehört zu keiner Umgebung – environmentId angeben (environment_list)."));
+        const serverInput = mcpServerInputSchema.parse({ ...serverFields, projectId: serverFields.scope === "project" ? project.id : null, environmentId: targetEnvironmentId });
         const savedServer = mcpServerStore.save(serverInput, serverId);
         eventHub.publish({ type: "integrations_changed" });
         return textResult(`MCP-Server „${savedServer.name}“ gespeichert (id ${savedServer.id}). Gilt ab der nächsten Nachricht.`);

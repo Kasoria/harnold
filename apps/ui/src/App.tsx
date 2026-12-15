@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ErrorBoundary } from "@/components/error-boundary";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, connectEvents } from "@/api";
 import { recordFileActivity } from "@/lib/file-activity";
@@ -823,7 +824,13 @@ export function App() {
     }),
   ];
 
-  const renderFeatureScreen = () => {
+  const renderFeatureScreen = () => (
+    <ErrorBoundary area={t("Bereich")} resetKey={`${route.screen}:${route.itemId ?? ""}`}>
+      {renderFeatureScreenContent()}
+    </ErrorBoundary>
+  );
+
+  const renderFeatureScreenContent = () => {
     switch (route.screen) {
       case "today":
         return (
@@ -966,6 +973,7 @@ export function App() {
             codexModels={codexStatus?.models ?? []}
             projects={projects.filter((project) => project.kind !== "quick")}
             onEnvironmentsChange={() => void refreshEnvironments()}
+            integrationsChangeCounter={integrationsChangeCounter}
             onOpenMemory={(environment) => {
               setMemoryProjectId(environment.projectIds[0]);
               navigate(`${routePath("memory", "environment")}/HARNOLD.md`);
@@ -1066,6 +1074,7 @@ export function App() {
   };
 
   const chatPane = (
+    <ErrorBoundary area={t("Chat")} resetKey={activeSessionId ?? ""}>
     <ChatPane
       teamAgents={teamForProject(activeProjectId)}
       onSetAgent={(agentId) => activeSessionId && api.setSessionAgent(activeSessionId, agentId).catch(reportError)}
@@ -1116,9 +1125,11 @@ export function App() {
       backgroundTasks={backgroundTasks}
       onStopBackgroundTask={(taskId) => activeSessionId && api.stopBackgroundTask(activeSessionId, taskId).catch(reportError)}
     />
+    </ErrorBoundary>
   );
 
   const workspacePane = activeProject ? (
+    <ErrorBoundary area={t("Workspace")} resetKey={activeProject.id}>
       <WorkspacePane
         key={activeProject.id}
         project={activeProject}
@@ -1133,6 +1144,7 @@ export function App() {
         onClose={() => setWorkspaceVisibility(false)}
         onError={reportError}
       />
+    </ErrorBoundary>
     ) : (
       <div className="h-full bg-canvas" />
     );

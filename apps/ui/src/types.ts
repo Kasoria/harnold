@@ -340,13 +340,15 @@ export type MemorySettingsView = MemorySettings & { resolvedWorkspaceDirectory: 
 export type McpTransport = "stdio" | "http" | "sse";
 export type McpServerInput = {
   name: string;
-  scope: "workspace" | "project";
+  /** environment = all projects of `environmentId`. Same name: project before environment before workspace. */
+  scope: "workspace" | "environment" | "project";
   projectId: string | null;
+  environmentId: string | null;
   transport: McpTransport;
   command: string;
   args: string[];
   url: string;
-  /** Empty value = keep stored secret. */
+  /** Empty value = keep stored secret. `${NAME}` = value from the project's environment. */
   env: Record<string, string>;
   headers: Record<string, string>;
   autoAllow: boolean;
@@ -358,6 +360,9 @@ export type McpServer = Omit<McpServerInput, "env" | "headers"> & {
   createdAt: number;
   envKeys: string[];
   headerKeys: string[];
+  /** Values that are only an environment reference (`${KEY}`, `Bearer ${KEY}`) – not secret. */
+  envReferences: Record<string, string>;
+  headerReferences: Record<string, string>;
   lastTest: McpServerTestResult | null;
   /** OAuth sign-in (HTTP/SSE servers). */
   oauth: { connected: boolean; expiresAt: number | null };

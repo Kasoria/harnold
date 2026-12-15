@@ -17,6 +17,7 @@ import { eventHub } from "./events.ts";
 import { settingsStore } from "./settings.ts";
 import { t } from "./i18n.ts";
 import { mcpOAuth, type McpOAuthStatus } from "./mcp-oauth.ts";
+import { environmentStore } from "./environments.ts";
 
 // ---------------------------------------------------------------- MCP servers
 
@@ -39,6 +40,7 @@ database.exec(`
 
 const mcpServerColumns = new Set((database.prepare("PRAGMA table_info(mcp_servers)").all() as { name: string }[]).map((column) => column.name));
 if (!mcpServerColumns.has("oauth")) database.exec("ALTER TABLE mcp_servers ADD COLUMN oauth TEXT NOT NULL DEFAULT ''");
+if (!mcpServerColumns.has("environment_id")) database.exec("ALTER TABLE mcp_servers ADD COLUMN environment_id TEXT NOT NULL DEFAULT ''");
 
 const reservedServerNames = new Set(["harnold", "harnold_memory", "harnold_media"]);
 
@@ -47,13 +49,15 @@ export const mcpServerInputSchema = z.object({
     .string()
     .regex(/^[A-Za-z0-9_-]{1,40}$/, "Name: nur Buchstaben, Ziffern, _ und - (max. 40)")
     .refine((serverName) => !reservedServerNames.has(serverName), "Name ist reserviert"),
-  scope: z.enum(["workspace", "project"]),
+  /** workspace = all projects; environment = all projects of `environmentId`; project = only `projectId`. */
+  scope: z.enum(["workspace", "environment", "project"]),
   projectId: z.string().nullable(),
+  environmentId: z.string().nullish().transform((environmentId) => environmentId ?? null),
   transport: z.enum(["stdio", "http", "sse"]),
   command: z.string(),
   args: z.array(z.string()),
   url: z.string(),
-  /** Values are secret; an empty value keeps the stored one. */
+  /** Values are secret; an empty value keeps the stored one. `${NAME}` is filled from the project's environment at start. */
   env: z.record(z.string(), z.string()),
   headers: z.record(z.string(), z.string()),
   autoAllow: z.boolean(),
@@ -71,8 +75,18 @@ export type McpServer = Omit<McpServerInput, "env" | "headers"> & {
 /** `needsAuth`: the server wants a sign-in (HTTP 401) – the UI then offers "Verbinden". */
 export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name: string; description: string }[]; error?: string; needsAuth?: boolean };
 
-/** Client-facing: secret values replaced by their keys only. */
-export type PublicMcpServer = Omit<McpServer, "env" | "headers"> & { envKeys: string[]; headerKeys: string[]; lastTest: McpServerTestResult | null; oauth: McpOAuthStatus };
+/**
+ * Client-facing: secret values replaced by their keys only. `envReferences`/`headerReferences` show values that are
+ * nothing but an environment reference (`${STRIPE_API_KEY}`, `Bearer ${TOKEN}`) – they contain no secret.
+ */
+export type PublicMcpServer = Omit<McpServer, "env" | "headers"> & {
+  envKeys: string[];
+  headerKeys: string[];
+  envReferences: Record<string, string>;
+  headerReferences: Record<string, string>;
+  lastTest: McpServerTestResult | null;
+  oauth: McpOAuthStatus;
+};
 
 type Row = Record<string, unknown>;
 type StoredSecrets = { env: Record<string, string>; headers: Record<string, string> };
@@ -84,6 +98,7 @@ const mapServer = (row: Row): McpServer => {
     name: String(row.name),
     scope: String(row.scope) as McpServer["scope"],
     projectId: row.project_id ? String(row.project_id) : null,
+    environmentId: row.environment_id ? String(row.environment_id) : null,
     transport: String(row.transport) as McpServer["transport"],
     command: String(row.command),
     args: JSON.parse(String(row.args)),
@@ -98,9 +113,41 @@ const mapServer = (row: Row): McpServer => {
 
 const lastTestResults = new Map<string, McpServerTestResult>();
 
+const variableReferencePattern = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const pureReferencePattern = /^(?:Bearer\s+)?\$\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+const referencesOnly = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).filter(([, value]) => pureReferencePattern.test(value.trim())));
+
 export function toPublicMcpServer(server: McpServer): PublicMcpServer {
   const { env, headers, ...rest } = server;
-  return { ...rest, envKeys: Object.keys(env), headerKeys: Object.keys(headers), lastTest: lastTestResults.get(server.id) ?? null, oauth: mcpOAuth.status(server.id) };
+  return {
+    ...rest,
+    envKeys: Object.keys(env),
+    headerKeys: Object.keys(headers),
+    envReferences: referencesOnly(env),
+    headerReferences: referencesOnly(headers),
+    lastTest: lastTestResults.get(server.id) ?? null,
+    oauth: mcpOAuth.status(server.id),
+  };
+}
+
+/** Names of `${NAME}` references in a server's command, args, url, env and headers. */
+export function referencedVariables(server: McpServer): string[] {
+  const texts = [server.command, ...server.args, server.url, ...Object.values(server.env), ...Object.values(server.headers)];
+  return [...new Set(texts.flatMap((text) => [...text.matchAll(variableReferencePattern)].map((match) => match[1])))];
+}
+
+/** Fills `${NAME}` from the environment's variables/accounts; values never get stored in the server config. */
+function resolveVariables(server: McpServer, variables: Record<string, string>): McpServer {
+  const fill = (text: string) => text.replace(variableReferencePattern, (_reference, variableName: string) => variables[variableName] ?? "");
+  const fillAll = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, fill(value)]));
+  return { ...server, command: fill(server.command), args: server.args.map(fill), url: fill(server.url), env: fillAll(server.env), headers: fillAll(server.headers) };
+}
+
+/** Variables a server sees when tested: its environment (or its project's); workspace servers have none. */
+function testVariablesFor(server: McpServer): Record<string, string> {
+  if (server.scope === "environment" && server.environmentId) return environmentStore.variablesForEnvironment(server.environmentId);
+  if (server.scope === "project" && server.projectId) return environmentStore.variablesForProject(server.projectId);
+  return {};
 }
 
 /** Keeps stored values for keys submitted empty; drops keys no longer listed. */
@@ -114,6 +161,8 @@ function mergeSecretValues(submitted: Record<string, string>, stored: Record<str
 
 function validateServerInput(serverInput: McpServerInput, existingId?: string): void {
   if (serverInput.scope === "project" && !(serverInput.projectId && projectStore.get(serverInput.projectId))) throw new Error(t("Projekt fehlt"));
+  if (serverInput.scope === "environment" && !(serverInput.environmentId && environmentStore.list().some((environment) => environment.id === serverInput.environmentId)))
+    throw new Error(t("Umgebung fehlt"));
   if (serverInput.transport === "stdio" && !serverInput.command.trim()) throw new Error(t("Befehl fehlt"));
   if (serverInput.transport !== "stdio" && !/^https?:\/\//.test(serverInput.url.trim())) throw new Error(t("URL muss mit http(s):// beginnen"));
   const duplicate = mcpServerStore
@@ -123,7 +172,9 @@ function validateServerInput(serverInput: McpServerInput, existingId?: string): 
         server.id !== existingId &&
         server.name === serverInput.name &&
         server.scope === serverInput.scope &&
-        (serverInput.scope === "workspace" || server.projectId === serverInput.projectId),
+        (serverInput.scope === "workspace" ||
+          (serverInput.scope === "project" && server.projectId === serverInput.projectId) ||
+          (serverInput.scope === "environment" && server.environmentId === serverInput.environmentId)),
     );
   if (duplicate) throw new Error(t("Name „{0}“ ist bereits vergeben", serverInput.name));
 }
@@ -147,9 +198,9 @@ export const mcpServerStore = {
     const id = serverId ?? randomUUID();
     database
       .prepare(
-        `INSERT INTO mcp_servers (id, name, scope, project_id, transport, command, args, url, secrets, auto_allow, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, scope = excluded.scope, project_id = excluded.project_id, transport = excluded.transport,
+        `INSERT INTO mcp_servers (id, name, scope, project_id, environment_id, transport, command, args, url, secrets, auto_allow, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, scope = excluded.scope, project_id = excluded.project_id, environment_id = excluded.environment_id, transport = excluded.transport,
            command = excluded.command, args = excluded.args, url = excluded.url, secrets = excluded.secrets, auto_allow = excluded.auto_allow, enabled = excluded.enabled`,
       )
       .run(
@@ -157,6 +208,7 @@ export const mcpServerStore = {
         serverInput.name,
         serverInput.scope,
         serverInput.scope === "project" ? (serverInput.projectId ?? "") : "",
+        serverInput.scope === "environment" ? (serverInput.environmentId ?? "") : "",
         serverInput.transport,
         serverInput.command.trim(),
         JSON.stringify(serverInput.args.filter((argument) => argument !== "")),
@@ -178,17 +230,28 @@ export const mcpServerStore = {
     eventHub.publish({ type: "integrations_changed" });
   },
 
-  /** Enabled servers for a project; project servers override workspace servers of the same name. */
+  /** Removes the servers bound to a deleted environment. */
+  removeForEnvironment(environmentId: string): void {
+    for (const server of mcpServerStore.list().filter((candidate) => candidate.scope === "environment" && candidate.environmentId === environmentId)) mcpServerStore.remove(server.id);
+  },
+
+  /**
+   * Servers active in a project. Same name: project before environment before workspace – the most specific entry
+   * decides, so a disabled project entry switches an environment/workspace server off for this project.
+   */
   activeFor(projectId: string): McpServer[] {
+    const environmentId = environmentStore.environmentIdForProject(projectId);
+    const precedence = { workspace: 0, environment: 1, project: 2 } as const;
+    const appliesHere = (server: McpServer) =>
+      server.scope === "workspace" ||
+      (server.scope === "environment" && Boolean(environmentId) && server.environmentId === environmentId) ||
+      (server.scope === "project" && server.projectId === projectId);
     const serversByName = new Map<string, McpServer>();
-    for (const server of mcpServerStore.list()) {
-      if (!server.enabled) continue;
-      if (server.scope === "workspace" && !serversByName.has(server.name)) serversByName.set(server.name, server);
+    for (const server of mcpServerStore.list().filter(appliesHere)) {
+      const current = serversByName.get(server.name);
+      if (!current || precedence[server.scope] > precedence[current.scope]) serversByName.set(server.name, server);
     }
-    for (const server of mcpServerStore.list()) {
-      if (server.enabled && server.scope === "project" && server.projectId === projectId) serversByName.set(server.name, server);
-    }
-    return [...serversByName.values()];
+    return [...serversByName.values()].filter((server) => server.enabled);
   },
 };
 
@@ -207,15 +270,19 @@ async function toAgentConfig(server: McpServer): Promise<McpServerConfig> {
 /** Options fragment for `query()`: MCP servers and the tools allowed without asking. */
 export async function agentIntegrationOptions(project: Project): Promise<{ mcpServers: Record<string, McpServerConfig>; allowedTools: string[]; skills: string[] | "all" }> {
   const activeServers = mcpServerStore.activeFor(project.id);
+  const environmentVariables = environmentStore.variablesForProject(project.id);
   return {
-    mcpServers: Object.fromEntries(await Promise.all(activeServers.map(async (server) => [server.name, await toAgentConfig(server)] as const))),
+    mcpServers: Object.fromEntries(await Promise.all(activeServers.map(async (server) => [server.name, await toAgentConfig(resolveVariables(server, environmentVariables))] as const))),
     allowedTools: activeServers.filter((server) => server.autoAllow).map((server) => `mcp__${server.name}`),
     skills: skillOptionFor(project),
   };
 }
 
 /** Connects once, lists the tools, disconnects. */
-export async function testMcpServer(server: McpServer): Promise<McpServerTestResult> {
+export async function testMcpServer(storedServer: McpServer): Promise<McpServerTestResult> {
+  const testVariables = testVariablesFor(storedServer);
+  const missingVariables = referencedVariables(storedServer).filter((variableName) => !testVariables[variableName]);
+  const server = resolveVariables(storedServer, testVariables);
   const project = server.projectId ? projectStore.get(server.projectId) : undefined;
   let transport: Transport;
   if (server.transport === "stdio") {
@@ -246,7 +313,12 @@ export async function testMcpServer(server: McpServer): Promise<McpServerTestRes
       tools: toolList.tools.map((listedTool) => ({ name: listedTool.name, description: (listedTool.description ?? "").split("\n")[0].slice(0, 200) })),
     };
   } catch (testError) {
-    const errorMessage = testError instanceof Error ? testError.message : String(testError);
+    const errorMessage = [
+      testError instanceof Error ? testError.message : String(testError),
+      missingVariables.length ? t("Ohne Wert in der Umgebung: {0}", missingVariables.join(", ")) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const needsAuth = server.transport !== "stdio" && (testError instanceof UnauthorizedError || (testError as { code?: unknown }).code === 401 || /\b401\b|unauthori[sz]ed|invalid_token/i.test(errorMessage));
     testResult = {
       ok: false,

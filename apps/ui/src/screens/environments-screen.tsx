@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
-import { BookOpen, CheckCircle2, CircleAlert, Download, Loader2, Lock, LockOpen, Plus, ShieldCheck, Trash2, X } from "lucide-react";
+import { BookOpen, CheckCircle2, CircleAlert, Download, Loader2, Lock, LockOpen, Plug, Plus, ShieldCheck, Trash2, X } from "lucide-react";
 import { api } from "@/api";
-import type { ClaudeAuthStatus, CustomProvider, Environment, EnvironmentAccountChecks, EnvironmentClaudeMode, EnvironmentInput, EnvironmentProvider, EnvironmentVariable, Project } from "@/types";
+import type { ClaudeAuthStatus, CustomProvider, Environment, EnvironmentAccountChecks, EnvironmentClaudeMode, EnvironmentInput, EnvironmentProvider, EnvironmentVariable, McpServer, Project } from "@/types";
+import { Switch } from "@/components/ui/switch";
+import { StatusDot } from "@/components/status-dot";
+import { McpServerEditor, mcpServerInputOf } from "./integrations-screen";
 import { ClaudeAccountSection } from "@/components/claude-connection";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,6 +31,8 @@ type EnvironmentsScreenProps = {
   environments: Environment[];
   projects: Project[];
   onEnvironmentsChange: () => void;
+  /** Bumps when MCP servers change (reloads the MCP section). */
+  integrationsChangeCounter: number;
   /** Opens the environment's memory (notes + files shared by all its projects). */
   onOpenMemory: (environment: Environment) => void;
   onError: (unknownError: unknown) => void;
@@ -91,6 +96,7 @@ export function EnvironmentsScreen(props: EnvironmentsScreenProps) {
               codexModels={props.codexModels}
               allEnvironments={props.environments}
               projects={props.projects}
+              integrationsChangeCounter={props.integrationsChangeCounter}
               onOpenMemory={props.onOpenMemory}
               onEditIcon={setIconDialogEnvironment}
               onSaved={(savedEnvironment) => {
@@ -160,6 +166,7 @@ function EnvironmentEditor(props: {
   codexModels: string[];
   allEnvironments: Environment[];
   projects: Project[];
+  integrationsChangeCounter: number;
   onOpenMemory: (environment: Environment) => void;
   onEditIcon: (environment: Environment) => void;
   onSaved: (savedEnvironment: Environment) => void;
@@ -414,7 +421,89 @@ function EnvironmentEditor(props: {
           )}
         </div>
       </form>
+      {existing && <EnvironmentMcpSection environment={existing} changeCounter={props.integrationsChangeCounter} onError={props.onError} />}
     </DetailPane>
+  );
+}
+
+/** MCP servers bound to this environment: active in all its projects, `${NAME}` filled from its accounts/variables. */
+function EnvironmentMcpSection(props: { environment: Environment; changeCounter: number; onError: (unknownError: unknown) => void }) {
+  const [servers, setServers] = useState<McpServer[]>([]);
+  /** Server id, "new" or null. */
+  const [openedItem, setOpenedItem] = useState<string | null>(null);
+  const [testingServerIds, setTestingServerIds] = useState<Set<string>>(new Set());
+  const { onError } = props;
+  const environmentId = props.environment.id;
+
+  const reload = () =>
+    api
+      .listMcpServers()
+      .then((allServers) => setServers(allServers.filter((server) => server.scope === "environment" && server.environmentId === environmentId)))
+      .catch(onError);
+  useEffect(() => {
+    void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [environmentId, props.changeCounter]);
+
+  const toggleEnabled = (server: McpServer, enabled: boolean) => api.updateMcpServer(server.id, mcpServerInputOf(server, { enabled })).then(reload).catch(onError);
+  const runTest = async (server: McpServer) => {
+    setTestingServerIds((previous) => new Set(previous).add(server.id));
+    await api.testMcpServer(server.id).catch(onError);
+    setTestingServerIds((previous) => {
+      const next = new Set(previous);
+      next.delete(server.id);
+      return next;
+    });
+    void reload();
+  };
+  const closeEditor = () => {
+    setOpenedItem(null);
+    void reload();
+  };
+  const environmentRef = { id: props.environment.id, name: props.environment.name };
+
+  return (
+    <section className="mt-6 grid gap-2 border-t pt-6">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-[12px] font-medium text-muted-foreground uppercase tracking-wide">{t("MCP-Server")}</h3>
+        {openedItem !== "new" && (
+          <Button type="button" size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-[12px] text-muted-foreground" onClick={() => setOpenedItem("new")}>
+            <Plus className="size-3.5" /> {t("MCP-Server")}
+          </Button>
+        )}
+      </div>
+      <p className="text-[12px] text-muted-foreground">
+        {t("Gilt in allen Projekten dieser Umgebung. ${NAME} in Umgebungsvariablen oder Headern wird aus den Konten und Variablen oben gefüllt.")}
+      </p>
+      {servers.length === 0 && openedItem !== "new" && <p className="py-2 text-[12.5px] text-muted-foreground">{t("Noch keine MCP-Server in dieser Umgebung.")}</p>}
+      {servers.map((server) => (
+        <div key={server.id} className="animate-in rounded-lg border fade-in duration-150">
+          <div className="flex items-center gap-2.5 px-3 py-2">
+            <Switch checked={server.enabled} onCheckedChange={(enabled) => void toggleEnabled(server, enabled)} aria-label={t("Aktiv")} />
+            <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setOpenedItem(openedItem === server.id ? null : server.id)}>
+              <span className="truncate text-[13px] font-medium">{server.name}</span>
+              <StatusDot status={!server.enabled || !server.lastTest ? "idle" : server.lastTest.ok ? "running" : "error"} />
+              <span className="truncate text-[11.5px] text-muted-foreground">
+                {server.lastTest?.ok ? t("{0} Tools verfügbar", server.lastTest.tools.length) : server.lastTest?.error ?? (server.transport === "stdio" ? server.command : server.url)}
+              </span>
+            </button>
+            <Button type="button" size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-[12px]" disabled={testingServerIds.has(server.id)} onClick={() => void runTest(server)}>
+              {testingServerIds.has(server.id) ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />} {t("Testen")}
+            </Button>
+          </div>
+          {openedItem === server.id && (
+            <div className="border-t p-3">
+              <McpServerEditor server={server} project={null} environment={environmentRef} lockedToEnvironment onDone={closeEditor} onError={onError} />
+            </div>
+          )}
+        </div>
+      ))}
+      {openedItem === "new" && (
+        <div className="rounded-lg border p-3">
+          <McpServerEditor server={null} project={null} environment={environmentRef} lockedToEnvironment onDone={closeEditor} onError={onError} />
+        </div>
+      )}
+    </section>
   );
 }
 

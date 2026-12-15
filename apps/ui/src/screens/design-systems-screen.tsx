@@ -231,6 +231,7 @@ function DesignSystemDetailView(props: {
   const [designSystem, setDesignSystem] = useState<DesignSystemDetail | null>(null);
   const [mode, setMode] = useState<"base" | "dark">("base");
   const [nameDraft, setNameDraft] = useState("");
+  const { saved, flashSaved } = useSavedFlash();
   const { designSystemId, onError } = props;
 
   useEffect(() => {
@@ -243,9 +244,8 @@ function DesignSystemDetailView(props: {
       .catch(onError);
   }, [designSystemId, props.designSystemsChangeCounter, onError]);
 
+  // Hooks above this line only – an early return before a hook crashes the whole app.
   if (!designSystem) return <div className="h-full" />;
-
-  const { saved, flashSaved } = useSavedFlash();
 
   const applyChange = (changedSystem: DesignSystemDetail) => {
     setDesignSystem(changedSystem);

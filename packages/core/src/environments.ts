@@ -236,10 +236,20 @@ export const environmentStore = {
     return row ? environmentStore.get(String(row.environment_id)) : null;
   },
 
+  environmentIdForProject(projectId: string): string | null {
+    const assignment = database.prepare("SELECT environment_id FROM environment_projects WHERE project_id = ?").get(projectId);
+    return assignment ? String(assignment.environment_id) : null;
+  },
+
   /** Process env for agent turns in this project; empty when it has no environment. */
   variablesForProject(projectId: string): Record<string, string> {
-    const assignment = database.prepare("SELECT environment_id FROM environment_projects WHERE project_id = ?").get(projectId);
-    const row = assignment && readRow(String(assignment.environment_id));
+    const environmentId = environmentStore.environmentIdForProject(projectId);
+    return environmentId ? environmentStore.variablesForEnvironment(environmentId) : {};
+  },
+
+  /** Accounts, git identity and variables of an environment as process env (also fills `${NAME}` in MCP servers). */
+  variablesForEnvironment(environmentId: string): Record<string, string> {
+    const row = readRow(environmentId);
     if (!row) return {};
     const secrets = readSecrets(row);
     const variables: Record<string, string> = {};

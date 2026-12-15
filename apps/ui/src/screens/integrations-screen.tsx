@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Check, KeyRound, Loader2, Plug, Plus, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Check, KeyRound, Loader2, Plug, Plus, Trash2, X } from "lucide-react";
 import { DetailPane, EmptyState, ListRow, MasterDetail, ScreenLayout } from "./screen-layout";
 import { api } from "@/api";
-import type { ExternalMcpServer, McpServer, McpServerInput, McpTransport, Project, Skill, SkillScope } from "@/types";
+import type { Environment, ExternalMcpServer, McpServer, McpServerInput, McpTransport, Project, Skill, SkillScope } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -49,7 +49,7 @@ export function splitCommandLine(commandLine: string): string[] {
 const joinCommandLine = (commandArguments: string[]) => commandArguments.map((argument) => (/[\s"']/.test(argument) || !argument ? JSON.stringify(argument) : argument)).join(" ");
 
 /** Parses Claude/Cursor style `{ "mcpServers": { name: {...} } }` (or the inner object) into inputs. */
-function parseMcpJson(jsonText: string, scope: McpServerInput["scope"], projectId: string | null): McpServerInput[] {
+function parseMcpJson(jsonText: string, scope: McpServerInput["scope"], projectId: string | null, environmentId: string | null): McpServerInput[] {
   const parsedJson = JSON.parse(jsonText) as Record<string, unknown>;
   const serverEntries = (parsedJson.mcpServers ?? parsedJson) as Record<string, Record<string, unknown>>;
   return Object.entries(serverEntries).map(([serverName, serverConfig]) => {
@@ -58,6 +58,7 @@ function parseMcpJson(jsonText: string, scope: McpServerInput["scope"], projectI
       name: serverName.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 40),
       scope,
       projectId: scope === "project" ? projectId : null,
+      environmentId: scope === "environment" ? environmentId : null,
       transport,
       command: String(serverConfig.command ?? ""),
       args: Array.isArray(serverConfig.args) ? serverConfig.args.map(String) : [],
@@ -80,18 +81,19 @@ function KeyValueEditor(props: { label: string; hint?: string; rows: KeyValueRow
           <div key={rowIndex} className="flex animate-in gap-1.5 fade-in duration-150">
             <Input className="w-2/5 font-mono text-[12.5px]" placeholder={props.keyPlaceholder} value={row.key} onChange={(changeEvent) => updateRow(rowIndex, { key: changeEvent.target.value })} />
             <Input
-              type="password"
+              type={row.value.includes("${") ? "text" : "password"}
+              autoComplete="off"
               className="flex-1 font-mono text-[12.5px]"
               placeholder={row.stored ? "gespeichert" : t("Wert")}
               value={row.value}
               onChange={(changeEvent) => updateRow(rowIndex, { value: changeEvent.target.value })}
             />
-            <Button variant="ghost" size="icon" className="size-9 shrink-0 text-muted-foreground" onClick={() => props.onChange(props.rows.filter((_, index) => index !== rowIndex))} aria-label={t("Entfernen")}>
+            <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 text-muted-foreground" onClick={() => props.onChange(props.rows.filter((_, index) => index !== rowIndex))} aria-label={t("Entfernen")}>
               <X className="size-3.5" />
             </Button>
           </div>
         ))}
-        <Button variant="ghost" size="sm" className="h-7 justify-self-start gap-1.5 px-2 text-[12px] text-muted-foreground" onClick={() => props.onChange([...props.rows, { key: "", value: "", stored: false }])}>
+        <Button type="button" variant="ghost" size="sm" className="h-7 justify-self-start gap-1.5 px-2 text-[12px] text-muted-foreground" onClick={() => props.onChange([...props.rows, { key: "", value: "", stored: false }])}>
           <Plus className="size-3.5" /> {t("Hinzufügen")}
         </Button>
       </div>
@@ -101,9 +103,21 @@ function KeyValueEditor(props: { label: string; hint?: string; rows: KeyValueRow
 
 const toRecord = (rows: KeyValueRow[]) => Object.fromEntries(rows.filter((row) => row.key.trim()).map((row) => [row.key.trim(), row.value]));
 
-function McpServerEditor(props: {
+/** Input that keeps every stored secret (empty values), with `changes` applied – for toggles and moves. */
+export function mcpServerInputOf(server: McpServer, changes: Partial<McpServerInput> = {}): McpServerInput {
+  const { id: _id, createdAt: _createdAt, envKeys, headerKeys, envReferences: _envReferences, headerReferences: _headerReferences, lastTest: _lastTest, oauth: _oauth, ...serverInput } = server;
+  const keepStored = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, ""]));
+  return { ...serverInput, env: keepStored(envKeys), headers: keepStored(headerKeys), ...changes };
+}
+
+const variableHint = () => t("Werte wie ${STRIPE_API_KEY} kommen beim Start aus der Umgebung des Projekts – der Key steht dann nicht in der Konfiguration.");
+
+export function McpServerEditor(props: {
   server: McpServer | null;
   project: Project | null;
+  /** Environment of the project (offered as scope), or the environment the editor is fixed to (`lockedToEnvironment`). */
+  environment: Pick<Environment, "id" | "name"> | null;
+  lockedToEnvironment?: boolean;
   /** Saved server id; null on cancel/removal. */
   onDone: (savedServerId: string | null) => void;
   onError: (unknownError: unknown) => void;
@@ -112,11 +126,24 @@ function McpServerEditor(props: {
   const [serverInput, setServerInput] = useState<McpServerInput>(() =>
     existingServer
       ? { ...existingServer, env: {}, headers: {} }
-      : { name: "", scope: props.project ? "project" : "workspace", projectId: props.project?.id ?? null, transport: "stdio", command: "", args: [], url: "", env: {}, headers: {}, autoAllow: false, enabled: true },
+      : {
+          name: "",
+          scope: props.lockedToEnvironment ? "environment" : props.project ? "project" : "workspace",
+          projectId: props.lockedToEnvironment ? null : (props.project?.id ?? null),
+          environmentId: props.lockedToEnvironment ? (props.environment?.id ?? null) : null,
+          transport: "stdio",
+          command: "",
+          args: [],
+          url: "",
+          env: {},
+          headers: {},
+          autoAllow: false,
+          enabled: true,
+        },
   );
   const [commandLine, setCommandLine] = useState(existingServer ? joinCommandLine([existingServer.command, ...existingServer.args].filter(Boolean)) : "");
-  const [envRows, setEnvRows] = useState<KeyValueRow[]>((existingServer?.envKeys ?? []).map((key) => ({ key, value: "", stored: true })));
-  const [headerRows, setHeaderRows] = useState<KeyValueRow[]>((existingServer?.headerKeys ?? []).map((key) => ({ key, value: "", stored: true })));
+  const [envRows, setEnvRows] = useState<KeyValueRow[]>((existingServer?.envKeys ?? []).map((key) => ({ key, value: existingServer?.envReferences[key] ?? "", stored: true })));
+  const [headerRows, setHeaderRows] = useState<KeyValueRow[]>((existingServer?.headerKeys ?? []).map((key) => ({ key, value: existingServer?.headerReferences[key] ?? "", stored: true })));
   const [jsonMode, setJsonMode] = useState(false);
   const [jsonText, setJsonText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -129,7 +156,7 @@ function McpServerEditor(props: {
     try {
       let savedServerId: string | null = null;
       if (jsonMode) {
-        for (const importedInput of parseMcpJson(jsonText, serverInput.scope, serverInput.projectId)) savedServerId = (await api.createMcpServer(importedInput)).id;
+        for (const importedInput of parseMcpJson(jsonText, serverInput.scope, serverInput.projectId, serverInput.environmentId)) savedServerId = (await api.createMcpServer(importedInput)).id;
       } else {
         const [command = "", ...commandArguments] = splitCommandLine(commandLine);
         const completeInput: McpServerInput = { ...serverInput, command, args: commandArguments, env: toRecord(envRows), headers: toRecord(headerRows) };
@@ -169,17 +196,29 @@ function McpServerEditor(props: {
         />
       )}
 
-      <FormField label={t("Gültig für")}>
-        <Select value={serverInput.scope} onValueChange={(value) => updateInput({ scope: value as McpServerInput["scope"], projectId: value === "project" ? (props.project?.id ?? null) : null })}>
-          <SelectTrigger className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {props.project && <SelectItem value="project">{t("Projekt „")}{props.project.name}“</SelectItem>}
-            <SelectItem value="workspace">{t("Alle Projekte")}</SelectItem>
-          </SelectContent>
-        </Select>
-      </FormField>
+      {!props.lockedToEnvironment && (
+        <FormField label={t("Gültig für")} hint={t("Bei gleichem Namen gilt Projekt vor Umgebung vor alle Projekte.")}>
+          <Select
+            value={serverInput.scope}
+            onValueChange={(value) =>
+              updateInput({
+                scope: value as McpServerInput["scope"],
+                projectId: value === "project" ? (props.project?.id ?? null) : null,
+                environmentId: value === "environment" ? (props.environment?.id ?? serverInput.environmentId) : null,
+              })
+            }
+          >
+            <SelectTrigger className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(props.project || serverInput.scope === "project") && <SelectItem value="project">{t("Projekt „{0}“", props.project?.name ?? "?")}</SelectItem>}
+              {(props.environment || serverInput.scope === "environment") && <SelectItem value="environment">{t("Umgebung „{0}“", props.environment?.name ?? "?")}</SelectItem>}
+              <SelectItem value="workspace">{t("Alle Projekte")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </FormField>
+      )}
 
       {jsonMode ? (
         <FormField label={t("Konfiguration")} hint={t("JSON wie in Claude Desktop (mcpServers).")}>
@@ -215,14 +254,14 @@ function McpServerEditor(props: {
               <FormField label={t("Befehl")}>
                 <Input className="font-mono text-[12.5px]" value={commandLine} placeholder={t("npx -y @modelcontextprotocol/server-github")} onChange={(changeEvent) => setCommandLine(changeEvent.target.value)} />
               </FormField>
-              <KeyValueEditor label={t("Umgebungsvariablen")} rows={envRows} keyPlaceholder="GITHUB_TOKEN" onChange={setEnvRows} />
+              <KeyValueEditor label={t("Umgebungsvariablen")} hint={variableHint()} rows={envRows} keyPlaceholder="GITHUB_TOKEN" onChange={setEnvRows} />
             </>
           ) : (
             <>
               <FormField label="URL">
                 <Input className="font-mono text-[12.5px]" value={serverInput.url} placeholder="https://example.com/mcp" onChange={(changeEvent) => updateInput({ url: changeEvent.target.value })} />
               </FormField>
-              <KeyValueEditor label={t("Header")} rows={headerRows} keyPlaceholder="Authorization" onChange={setHeaderRows} />
+              <KeyValueEditor label={t("Header")} hint={variableHint()} rows={headerRows} keyPlaceholder="Authorization" onChange={setHeaderRows} />
             </>
           )}
 
@@ -237,16 +276,16 @@ function McpServerEditor(props: {
       )}
 
       <div className="flex items-center gap-2">
-        <Button size="sm" disabled={saving} onClick={() => void save()}>
+        <Button type="button" size="sm" disabled={saving} onClick={() => void save()}>
           {saving && <Loader2 className="size-3.5 animate-spin" />}
           {existingServer ? t("Speichern") : jsonMode ? t("Importieren") : t("Hinzufügen")}
           <SavedCheck saved={saved} />
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => props.onDone(null)}>
+        <Button type="button" size="sm" variant="ghost" onClick={() => props.onDone(null)}>
           {t("Abbrechen")}
         </Button>
         {existingServer && (
-          <Button size="sm" variant="ghost" className="ml-auto gap-1.5 text-muted-foreground hover:text-destructive" onClick={() => void remove()}>
+          <Button type="button" size="sm" variant="ghost" className="ml-auto gap-1.5 text-muted-foreground hover:text-destructive" onClick={() => void remove()}>
             <Trash2 className="size-3.5" /> {t("Entfernen")}
           </Button>
         )}
@@ -269,7 +308,13 @@ type IntegrationsScreenProps = {
 
 const skillKeyOf = (skill: Skill) => `${skill.scope}:${skill.path}`;
 
-function McpServerDetail(props: { server: McpServer; project: Project | null; onDone: (savedServerId: string | null) => void; onError: (unknownError: unknown) => void }) {
+function McpServerDetail(props: {
+  server: McpServer;
+  project: Project | null;
+  environment: Pick<Environment, "id" | "name"> | null;
+  onDone: (savedServerId: string | null) => void;
+  onError: (unknownError: unknown) => void;
+}) {
   const [testing, setTesting] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
@@ -305,6 +350,15 @@ function McpServerDetail(props: { server: McpServer; project: Project | null; on
     }
   };
 
+  const moveToEnvironment = async () => {
+    if (!props.environment) return;
+    if (!(await confirmAction({ title: t("In Umgebung „{0}“ verschieben?", props.environment.name), description: t("„{0}“ gilt danach in allen Projekten dieser Umgebung.", server.name), confirmLabel: t("Verschieben") }))) return;
+    await api
+      .updateMcpServer(server.id, mcpServerInputOf(server, { scope: "environment", environmentId: props.environment.id, projectId: null }))
+      .then(() => toast.success(t("„{0}“ gilt jetzt in Umgebung „{1}“", server.name, props.environment?.name ?? "")))
+      .catch(props.onError);
+  };
+
   const disconnect = async () => {
     if (!(await confirmAction({ title: t("Abmelden?"), description: t("Harnold löscht die Anmeldung für „{0}“.", server.name), confirmLabel: t("Abmelden"), destructive: true }))) return;
     await api.disconnectMcpServerOAuth(server.id).catch(props.onError);
@@ -319,6 +373,11 @@ function McpServerDetail(props: { server: McpServer; project: Project | null; on
       }
       actions={
         <div className="flex items-center gap-2">
+          {server.scope === "project" && props.environment && (
+            <Button size="sm" variant="ghost" title={t("Gilt dann in allen Projekten von „{0}“", props.environment.name)} onClick={() => void moveToEnvironment()}>
+              <ArrowUpRight className="size-3.5" /> {t("In Umgebung verschieben")}
+            </Button>
+          )}
           {isRemote && !server.oauth.connected && (
             <Button size="sm" variant={server.lastTest?.needsAuth ? "default" : "secondary"} disabled={connecting && !signInUrl} onClick={() => void connect()}>
               {connecting ? <Loader2 className="size-3.5 animate-spin" /> : <KeyRound className="size-3.5" />} {t("Verbinden")}
@@ -370,7 +429,7 @@ function McpServerDetail(props: { server: McpServer; project: Project | null; on
           )}
         </div>
       )}
-      <McpServerEditor key={server.id} server={server} project={props.project} onDone={props.onDone} onError={props.onError} />
+      <McpServerEditor key={server.id} server={server} project={props.project} environment={props.environment} onDone={props.onDone} onError={props.onError} />
     </DetailPane>
   );
 }
@@ -430,28 +489,39 @@ function ExternalMcpServers(props: { project: Project | null; changeCounter: num
 
 function McpServersView(props: { project: Project | null; selectedItemId: string | null; onSelect: (itemId: string | null) => void; changeCounter: number; onError: (unknownError: unknown) => void }) {
   const [servers, setServers] = useState<McpServer[]>([]);
+  const [environments, setEnvironments] = useState<Environment[]>([]);
 
   useEffect(() => {
     api.listMcpServers().then(setServers).catch(props.onError);
+    api.listEnvironments().then(setEnvironments).catch(props.onError);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.changeCounter]);
 
-  const visibleServers = servers.filter((server) => server.scope === "workspace" || server.projectId === props.project?.id);
+  const projectEnvironment = environments.find((environment) => props.project && environment.projectIds.includes(props.project.id)) ?? null;
+  const visibleServers = servers.filter(
+    (server) =>
+      server.scope === "workspace" ||
+      (server.scope === "project" && server.projectId === props.project?.id) ||
+      (server.scope === "environment" && server.environmentId === projectEnvironment?.id),
+  );
   const selectedServer = visibleServers.find((server) => server.id === props.selectedItemId) ?? null;
+  // Same name: project before environment before workspace – the others are shadowed here.
+  const scopeRank = { workspace: 0, environment: 1, project: 2 } as const;
+  const isShadowed = (server: McpServer) => visibleServers.some((other) => other.name === server.name && scopeRank[other.scope] > scopeRank[server.scope]);
+  const scopeLabel = (server: McpServer) =>
+    server.scope === "workspace" ? t("Alle Projekte") : server.scope === "environment" ? t("Umgebung „{0}“", projectEnvironment?.name ?? "?") : t("Nur dieses Projekt");
 
   const toggleEnabled = async (server: McpServer, enabled: boolean) => {
-    const { id: _id, createdAt: _createdAt, envKeys, headerKeys, lastTest: _lastTest, oauth: _oauth, ...serverInput } = server;
-    const keepStored = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, ""]));
-    await api.updateMcpServer(server.id, { ...serverInput, enabled, env: keepStored(envKeys), headers: keepStored(headerKeys) }).catch(props.onError);
+    await api.updateMcpServer(server.id, mcpServerInputOf(server, { enabled })).catch(props.onError);
   };
 
   const detail =
     props.selectedItemId === "new" ? (
       <DetailPane detailKey="new" title={t("MCP-Server hinzufügen")} subtitle={t("Lokal per Befehl oder entfernt per HTTP/SSE. Schon eingerichtete Server aus anderen Tools stehen links unter „Mitgebracht“.")}>
-        <McpServerEditor server={null} project={props.project} onDone={props.onSelect} onError={props.onError} />
+        <McpServerEditor server={null} project={props.project} environment={projectEnvironment} onDone={props.onSelect} onError={props.onError} />
       </DetailPane>
     ) : selectedServer ? (
-      <McpServerDetail server={selectedServer} project={props.project} onDone={props.onSelect} onError={props.onError} />
+      <McpServerDetail server={selectedServer} project={props.project} environment={projectEnvironment} onDone={props.onSelect} onError={props.onError} />
     ) : (
       <EmptyState
         title={visibleServers.length ? t("Server wählen") : t("Noch keine MCP-Server")}
@@ -492,8 +562,9 @@ function McpServersView(props: { project: Project | null; selectedItemId: string
                 {server.lastTest?.ok && <span className="text-[11px] text-muted-foreground">{server.lastTest.tools.length} {t("Tools")}</span>}
               </div>
               <div className="truncate text-[11.5px] text-muted-foreground">
-                {server.scope === "workspace" ? t("Alle Projekte") : t("Nur dieses Projekt")}
+                {scopeLabel(server)}
                 {server.autoAllow && t(" · ohne Nachfrage")}
+                {isShadowed(server) && t(" · überschrieben")}
               </div>
             </ListRow>
           ))

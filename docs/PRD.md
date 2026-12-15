@@ -67,7 +67,7 @@ Heute: Artifact erstellen → teilen → Claude Code öffnen → Ordner wählen 
 - Provider-Adapter: lokal (whisper.cpp, Piper) oder API (OpenAI, ElevenLabs, Deepgram).
 
 ### 7. Integrationen
-- MCP-Server (stdio, HTTP), global oder je Projekt.
+- MCP-Server (stdio, HTTP), global, je Umgebung oder je Projekt (Vorrang: Projekt > Umgebung > global); `${VAR}` in env/headers kommt verschlüsselt aus der Umgebung.
 - Skills (Claude-Skill-Format, kompatibel).
 - Secrets verschlüsselt im Workspace gespeichert.
 

@@ -69,6 +69,7 @@ function toInput(name: string, rawServer: RawServer, project: Project | null, so
     name: harnoldName(name),
     scope: projectScoped ? "project" : "workspace",
     projectId: projectScoped ? project.id : null,
+    environmentId: null,
     transport,
     command: rawServer.command ?? "",
     args: rawServer.args ?? [],

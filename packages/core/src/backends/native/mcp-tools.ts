@@ -10,6 +10,7 @@ import { agentIntegrationOptions } from "../../integrations.ts";
 import { agentExtensions } from "../../agent-extensions.ts";
 import { createHarnoldToolServers, harnoldAutoAllowedToolNames } from "../../harnold-tools.ts";
 import type { ToolDefinition } from "./model-adapters.ts";
+import { sandboxedCommand, sandboxedEnvironment, type SandboxPolicy } from "../../sandbox.ts";
 
 /** MCP tools (Harnold's own + the user's servers) as tools for Harnold's agent. */
 export type McpToolHandle = ToolDefinition & {
@@ -22,7 +23,7 @@ export type McpToolHandle = ToolDefinition & {
 
 const apiNamePattern = /[^a-zA-Z0-9_-]/g;
 
-export async function connectMcpTools(project: Project, sessionId: string, permissionMode: string): Promise<{ tools: McpToolHandle[]; warnings: string[]; close: () => Promise<void> }> {
+export async function connectMcpTools(project: Project, sessionId: string, permissionMode: string, sandbox: SandboxPolicy | null = null): Promise<{ tools: McpToolHandle[]; warnings: string[]; close: () => Promise<void> }> {
   const clients: Client[] = [];
   const tools: McpToolHandle[] = [];
   const warnings: string[] = [];
@@ -73,7 +74,11 @@ export async function connectMcpTools(project: Project, sessionId: string, permi
     let transport: Transport | null = null;
     if (serverConfig.type === "stdio" || serverConfig.type === undefined) {
       const inheritedEnvironment = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      transport = new StdioClientTransport({ command: serverConfig.command, args: serverConfig.args, env: { ...inheritedEnvironment, ...serverConfig.env }, cwd: project.path || os.homedir(), stderr: "ignore" });
+      // A member's agent starts the server inside its sandbox, without Harnold's own secrets.
+      const serverEnvironment = { ...inheritedEnvironment, ...serverConfig.env };
+      const started = sandbox ? sandboxedCommand(sandbox, serverConfig.command, serverConfig.args ?? []) : { command: serverConfig.command, args: serverConfig.args };
+      const startEnvironment = sandbox ? (Object.fromEntries(Object.entries(sandboxedEnvironment(serverEnvironment, sandbox)).filter((entry): entry is [string, string] => entry[1] !== undefined)) as Record<string, string>) : serverEnvironment;
+      transport = new StdioClientTransport({ command: started.command, args: started.args, env: startEnvironment, cwd: project.path || os.homedir(), stderr: "ignore" });
     } else if (serverConfig.type === "http") transport = new StreamableHTTPClientTransport(new URL(serverConfig.url), { requestInit: { headers: serverConfig.headers } });
     else if (serverConfig.type === "sse") transport = new SSEClientTransport(new URL(serverConfig.url), { requestInit: { headers: serverConfig.headers } });
     if (!transport) continue;

@@ -4,13 +4,14 @@ import path from "node:path";
 import type { ToolDefinition } from "./model-adapters.ts";
 import type { PermissionMode } from "../types.ts";
 import { isWindows, killProcessTree, shellInvocation } from "../../platform.ts";
+import { sandboxedCommand, type SandboxPolicy } from "../../sandbox.ts";
 
 /**
  * Tools of Harnold's own agent. Names and input fields follow the common coding-agent vocabulary
  * (Read, Write, Edit, Glob, Grep, Bash, WebFetch) so the chat shows them like any other agent's tools.
  */
 export type ToolRisk = "read" | "edit" | "network" | "execute";
-export type NativeToolContext = { cwd: string; allowedRoots: string[]; env: NodeJS.ProcessEnv; signal: AbortSignal; permissionMode: PermissionMode };
+export type NativeToolContext = { cwd: string; allowedRoots: string[]; env: NodeJS.ProcessEnv; signal: AbortSignal; permissionMode: PermissionMode; sandbox: SandboxPolicy | null };
 export type NativeTool = ToolDefinition & { risk: ToolRisk; run: (input: Record<string, unknown>, context: NativeToolContext) => Promise<string> };
 
 const ignoredDirectories = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", "__pycache__", ".venv"]);
@@ -21,8 +22,33 @@ const text = (value: unknown, name: string): string => {
   return value;
 };
 
-function resolveInside(context: NativeToolContext, inputPath: unknown, name = "file_path"): string {
+const isInside = (candidate: string, roots: string[]) => roots.some((root) => candidate === root || candidate.startsWith(root + path.sep));
+
+/** Real path of the file or, for a new one, of its closest existing parent (a symlink must not lead out). */
+function realPathOf(candidate: string): string {
+  let current = candidate;
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(current), ...missing.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return candidate;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function resolveInside(context: NativeToolContext, inputPath: unknown, name = "file_path", write = false): string {
   const resolved = path.resolve(context.cwd, text(inputPath, name));
+  // A member's agent: these tools run inside Harnold, so they check the sandbox's folders themselves.
+  if (context.sandbox) {
+    const realPath = realPathOf(resolved);
+    const roots = write ? context.sandbox.readWrite : [...context.sandbox.readWrite, ...context.sandbox.readOnly];
+    if (!isInside(resolved, roots) || !isInside(realPath, roots)) throw new Error(`Pfad liegt außerhalb der Sandbox: ${resolved}`);
+    return resolved;
+  }
   if (context.permissionMode === "bypassPermissions") return resolved;
   const inside = context.allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
   if (!inside) throw new Error(`Pfad liegt außerhalb des Projekts: ${resolved}`);
@@ -91,7 +117,7 @@ export const nativeTools: NativeTool[] = [
     risk: "edit",
     inputSchema: { type: "object", properties: { file_path: { type: "string" }, content: { type: "string" } }, required: ["file_path", "content"] },
     async run(input, context) {
-      const filePath = resolveInside(context, input.file_path);
+      const filePath = resolveInside(context, input.file_path, "file_path", true);
       const content = typeof input.content === "string" ? input.content : "";
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, content);
@@ -108,7 +134,7 @@ export const nativeTools: NativeTool[] = [
       required: ["file_path", "old_string", "new_string"],
     },
     async run(input, context) {
-      const filePath = resolveInside(context, input.file_path);
+      const filePath = resolveInside(context, input.file_path, "file_path", true);
       const oldString = text(input.old_string, "old_string");
       const newString = typeof input.new_string === "string" ? input.new_string : "";
       const original = fs.readFileSync(filePath, "utf8");
@@ -181,7 +207,8 @@ export const nativeTools: NativeTool[] = [
         // Eigene Prozessgruppe (Windows: Prozessbaum), damit Stop/Timeout auch Kindprozesse (z. B. Dev-Server) beendet.
         // Unter Windows öffnet detached ein eigenes Konsolenfenster, dort darum nicht.
         const shell = shellInvocation(text(input.command, "command"));
-        const child = spawn(shell.command, shell.args, { cwd: context.cwd, env: context.env, detached: !isWindows, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments });
+        const started = context.sandbox ? sandboxedCommand(context.sandbox, shell.command, shell.args) : shell;
+        const child = spawn(started.command, started.args, { cwd: context.cwd, env: context.env, detached: !isWindows, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments });
         let output = "";
         let timedOut = false;
         let finished = false;

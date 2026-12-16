@@ -6,6 +6,7 @@ import path from "node:path";
 import type { IPty } from "node-pty";
 import { environmentStore } from "./environments.ts";
 import { t } from "./i18n.ts";
+import { policyFor, sandboxedCommand, sandboxedEnvironment, sandboxedRequestUser } from "./sandbox.ts";
 
 /**
  * Terminals in the project folder (Workspace → Terminal). They live in the Core, not in the browser:
@@ -83,21 +84,30 @@ export function createTerminal(project: { id: string; path: string }, size: { co
   if (projectTerminals.length >= maxTerminalsPerProject) throw new Error(t("Höchstens {0} Terminals je Projekt.", String(maxTerminalsPerProject)));
   const shellPath = defaultShell();
   const workingDirectory = fs.existsSync(startDirectory) ? startDirectory : os.homedir();
-  const ptyProcess = pty.spawn(shellPath, process.platform === "win32" ? [] : ["-l"], {
+  let shellCommand = { command: shellPath, args: process.platform === "win32" ? [] : ["-l"] };
+  let terminalEnvironment: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...environmentStore.variablesForProject(project.id),
+    TERM: "xterm-256color",
+    COLORTERM: "truecolor",
+    TERM_PROGRAM: "Harnold",
+    // The Core's own settings are not meant for programs started in the terminal.
+    HARNOLD_TOKEN: "",
+    HARNOLD_EXIT_WITH_PARENT: "",
+  };
+  // A member's terminal is a shell inside the sandbox: only the project folder and its own home.
+  const sandboxedUserId = sandboxedRequestUser();
+  if (sandboxedUserId) {
+    const policy = policyFor(sandboxedUserId, { writable: [...new Set([project.path, workingDirectory])], projectId: project.id });
+    shellCommand = sandboxedCommand(policy, shellPath, shellCommand.args);
+    terminalEnvironment = sandboxedEnvironment(terminalEnvironment, policy, project.id);
+  }
+  const ptyProcess = pty.spawn(shellCommand.command, shellCommand.args, {
     name: "xterm-256color",
     cols: Math.max(2, Math.floor(size.cols)),
     rows: Math.max(2, Math.floor(size.rows)),
     cwd: workingDirectory,
-    env: {
-      ...process.env,
-      ...environmentStore.variablesForProject(project.id),
-      TERM: "xterm-256color",
-      COLORTERM: "truecolor",
-      TERM_PROGRAM: "Harnold",
-      // The Core's own settings are not meant for programs started in the terminal.
-      HARNOLD_TOKEN: "",
-      HARNOLD_EXIT_WITH_PARENT: "",
-    } as Record<string, string>,
+    env: Object.fromEntries(Object.entries(terminalEnvironment).filter((entry): entry is [string, string] => entry[1] !== undefined)),
   });
   const session: TerminalSession = {
     id: randomUUID(),

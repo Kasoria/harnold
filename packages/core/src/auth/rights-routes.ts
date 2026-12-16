@@ -13,6 +13,7 @@ import { channelStore } from "../channels/store.ts";
 import { mailInboxStore } from "../mail/inbox.ts";
 import { taskStore } from "../tasks.ts";
 import type { ResourceType } from "./access.ts";
+import { sandboxSettings } from "../sandbox.ts";
 
 /** Display name of a resource; null when it no longer exists. */
 function resourceName(resourceType: ResourceType, resourceId: string): string | null {
@@ -121,6 +122,15 @@ export function registerRightsRoutes(app: Hono<AuthEnv>): void {
       return [{ resourceType, resourceId: String(row.resource_id), name, level: String(row.level), via, owner: row.subject_type === "owner" }];
     });
     return context.json({ groups: groups.map((group) => ({ id: group.id, name: group.name })), entries });
+  });
+
+  /** Sandbox for members' agents, terminals and git (admins only – routes without a rule are). */
+  app.get("/api/sandbox", (context) => context.json(sandboxSettings.status()));
+  app.put("/api/sandbox", async (context) => {
+    const { enabled } = z.object({ enabled: z.boolean() }).parse(await context.req.json());
+    sandboxSettings.setEnabled(enabled);
+    auditLog.record({ ...actorOf(context), action: "sandbox.update", target: t("Sandbox"), details: enabled ? t("aktiviert") : t("deaktiviert"), ip: clientIpOf(context) });
+    return context.json(sandboxSettings.status());
   });
 
   app.get("/api/audit", (context) => {

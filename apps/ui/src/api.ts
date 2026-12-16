@@ -1,6 +1,6 @@
 import { currentLanguage, t } from "@/lib/i18n";
 import type { PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
-import type { AccessLevel, AccountView, AuditEntry, AuthClient, AuthSettings, AuthState, AuthUser, Directory, InvitationShare, LoginResult, OpenInvitation, ResourceShare, ResourceShares, ResourceType, SessionSharing, UserGroup, UserInvitation } from "./types.ts";
+import type { AccessLevel, AccountView, AuditEntry, AuthClient, AuthSettings, AuthState, AuthUser, Directory, InvitationShare, LoginResult, OpenInvitation, ResourceShare, ResourceShares, ResourceType, SandboxStatus, SessionSharing, UserGroup, UserInvitation } from "./types.ts";
 import type { TeamAgent, TeamAgentInput, ExternalMcpServer, ManagedFile, Attachment, PluginInfo, QuickChatSettings, AgentCommand, TodayOverview, Environment, EnvironmentAccountChecks, EnvironmentProvider, EnvironmentInput, ImageRequest, ImageSettings, ImageSettingsView, AgentRuntimeStatus, AgentBackendId, AgentBackendsView, AgentRole, AgentRoleDefaults, AgentRoleSettings, CodexAuthMode, CodexStatus, ProviderInput, ProviderProtocol, ProvidersView, ClaudeAuthMode, ClaudeAuthStatus, DesignSystemDetail, DesignSystemLinkTarget, DesignSystemSummary, TokenTree, McpServer, McpServerInput, McpServerTestResult, Skill, SkillScope, MemoryFile, MemoryNoteRef, MemoryNoteSummary, MemoryScope, MemorySearchHit, MemorySettings, MemorySettingsView, VoiceSecretKey, VoiceSettings, VoiceSettingsView, CanvasDocument, Channel, ChannelInput, MailActivity, MailInbox, MailInboxInput, Task, TaskInput, TaskRun, ContextFolder, ContextFolders, FolderBrowseResult, ChatItem, ContextBreakdown, LimitsView, QueuedMessage, FileNode, BackgroundTask, DevServer, PreviewOpening, GitStatus, GitCommit, GitBranches, TerminalInfo, ProjectRoot, DirectoryEntry, WorktreeStatus, EffortLevel, RewindResult, PermissionAnswer, PermissionMode, Project, ServerEvent, Session, TransferFolders, TransferJob, TransferSelection } from "./types.ts";
 
 /** Core address: same origin by default (dev proxy / server mode), overridable for remote workspaces. */
@@ -115,6 +115,8 @@ export const rightsApi = {
   deleteGroup: (groupId: string) => request<{ ok: true }>("DELETE", `/api/groups/${groupId}`),
   userAccess: (userId: string) =>
     request<{ groups: { id: string; name: string }[]; entries: { resourceType: ResourceType; resourceId: string; name: string; level: AccessLevel; via: string | null; owner: boolean }[] }>("GET", `/api/users/${userId}/access`),
+  sandbox: () => request<SandboxStatus>("GET", "/api/sandbox"),
+  setSandbox: (enabled: boolean) => request<SandboxStatus>("PUT", "/api/sandbox", { enabled }),
   audit: (before?: number) => request<AuditEntry[]>("GET", `/api/audit${before ? `?before=${before}` : ""}`),
   setSessionSharing: (sessionId: string, sharing: SessionSharing) => request<{ ok: true; sharing: SessionSharing }>("PUT", `/api/sessions/${sessionId}/sharing`, { sharing }),
 };

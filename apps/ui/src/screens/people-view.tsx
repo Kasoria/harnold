@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Link2, Loader2, Mail, Plus, ScrollText, Settings2, ShieldCheck, Trash2, UserRound, Users } from "lucide-react";
 import { authApi, invitationLink, rightsApi } from "@/api";
 import type { AuthSettings, AuthUser, InvitationShare, UserGroup, UserInvitation, UserRole } from "@/types";
-import { AuditLogView, GroupDetail, InvitePresets, PersonAccessSummary } from "./people-rights";
+import { AuditLogView, GroupDetail, InvitePresets, PersonAccessSummary, SandboxSettingsView } from "./people-rights";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -367,6 +367,8 @@ export function PeopleView(props: {
       </DetailPane>
     ) : props.selection === "audit" ? (
       <AuditLogView onError={onError} />
+    ) : props.selection === "sandbox" ? (
+      <SandboxSettingsView onError={onError} />
     ) : selectedGroupId === "new" || selectedGroup ? (
       <GroupDetail
         key={selectedGroup?.id ?? "new"}
@@ -452,6 +454,9 @@ export function PeopleView(props: {
             </ListRow>
             <ListRow selected={props.selection === "audit"} onSelect={() => props.onSelect("audit")} leading={<ScrollText className="size-4 text-muted-foreground" />}>
               <div className="text-[13px]">{t("Protokoll")}</div>
+            </ListRow>
+            <ListRow selected={props.selection === "sandbox"} onSelect={() => props.onSelect("sandbox")} leading={<ShieldCheck className="size-4 text-muted-foreground" />}>
+              <div className="text-[13px]">{t("Sandbox")}</div>
             </ListRow>
           </div>
           {people.length === 0 && (

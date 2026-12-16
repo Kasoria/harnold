@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { sandboxedExecutable } from "../sandbox.ts";
 import { Codex, type SandboxMode, type ThreadEvent, type ThreadItem, type ThreadOptions, type UserInput } from "@openai/codex-sdk";
 import type { ChatItemPayload } from "../db.ts";
 import { resolveInsideProject } from "../files.ts";
@@ -101,7 +102,7 @@ export const codexBackend: AgentBackend = {
     const projectEnvironment = environmentStore.forProject(input.project.id);
     const harnoldServers = harnoldMcp.register(input.project, input.sessionId, input.permissionMode);
     const codex = new Codex({
-      codexPathOverride: await codexExecutable(),
+      codexPathOverride: input.sandbox ? sandboxedExecutable(input.sandbox, await codexExecutable()) : await codexExecutable(),
       env: toStringEnvironment(input.env),
       config: ({
         developer_instructions: input.systemPromptAppend,

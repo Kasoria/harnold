@@ -1330,4 +1330,11 @@ export const englishTexts: Record<string, string> = {
   "über {0}": "via {0}",
   "„{0}“ freigeben": "Share “{0}”",
   "Gruppe nicht gefunden": "Group not found",
+  "Sandbox": "Sandbox",
+  "Sandbox geändert": "Sandbox changed",
+  "Sandbox für Mitglieder": "Sandbox for members",
+  "Agents, Terminals und Git von Mitgliedern sehen nur ihre Projekte und freigegebenen Ordner.": "Members' agents, terminals and git only see their projects and shared folders.",
+  "Kein Zugriff auf Harnolds Daten, andere Projekte, fremde Chats oder Docker. Owner und Admins arbeiten ohne Sandbox.": "No access to Harnold's data, other projects, other people's chats or Docker. Owner and admins work without a sandbox.",
+  "Dieser Server bietet keine Sandbox (Linux mit Landlock nötig). Mitglieder können darum keine Agents, Terminals oder Git nutzen, solange sie eingeschaltet ist.": "This server offers no sandbox (Linux with Landlock required). While it is switched on, members can't use agents, terminals or git.",
+  "Ausgeschaltet: Die Agents von Mitgliedern können alles auf dem Server lesen. Nur für ein vertrautes Team.": "Switched off: members' agents can read everything on the server. Only for a trusted team.",
 };

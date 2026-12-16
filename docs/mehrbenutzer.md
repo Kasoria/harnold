@@ -47,7 +47,7 @@ Sessions: privat beim Ersteller, teilbar mit dem Projekt-Team (lesen oder mitsch
 
 1. **Harnold-Tools** (project_list, session_read, environment_*, mcp_server_*, team_*, …): ✅ gefiltert und geprüft mit den Rechten des Nutzers (`auth/tool-guard.ts`; unbekannte Tools nur für Admins).
 2. **Umgebungs-Keys/MCP**: ✅ nur Umgebungen, die der Nutzer nutzen darf (Agent-Turns, Terminals, Git, Tasks, Channels, Mail).
-3. **Shell & Dateien**: ohne Sandbox kann ein Agent technisch den ganzen Server lesen. Ziel: Sandbox pro Durchlauf mit Zugriff nur auf Projektordner + freigegebene Kontext-Ordner (Optionen prüfen: Claude-Code-Sandbox, bubblewrap, Container). Phase 3. Bis dahin: vertrautes Team.
+3. **Shell & Dateien**: ✅ Landlock-Sandbox für Mitglieder (siehe Phase 3).
 
 ## Phasen
 
@@ -58,4 +58,12 @@ Sessions: privat beim Ersteller, teilbar mit dem Projekt-Team (lesen oder mitsch
    - Sessions: standardmäßig privat, teilbar „Projekt-Team liest/schreibt mit“; Task-/Postfach-Sessions folgen der Einheit.
    - Agent handelt für den Absender (`agentActors`), Tasks/Channels/Mail für den Ersteller der Einheit; vom Agent angelegte Ressourcen gehören dem Nutzer.
    - WebSocket-Events gefiltert (`auth/event-filter.ts`), Audit-Log ein Jahr (Team → Protokoll), Einladungen mit Freigaben und Gruppen vorbelegt.
-3. **Sandbox**: Shell/Dateien der Agents auf freigegebene Ordner begrenzen.
+3. ✅ **Sandbox**: Shell/Dateien der Agents auf freigegebene Ordner begrenzen (`sandbox.ts`, `sandbox/landlock-exec.py`).
+   - Technik: Linux Landlock (Kernel ≥ 5.13, ohne Root, läuft im Docker-Container; bubblewrap scheitert dort an gesperrten User-Namespaces). Ein Python-Helfer setzt die Regeln und startet dann das Programm; alle Kindprozesse erben sie. Ohne Landlock: Mitglieder können keine Agents/Terminals/Git nutzen (fail closed).
+   - Gilt für Mitglieder (Owner/Admins ohne Sandbox), schaltbar unter Team → Sandbox (Standard an, Änderung im Protokoll).
+   - Sichtbar: Projektordner, Worktree, Kontext-Ordner der Memory-Ebenen (lesen/schreiben); Workspace-/Umgebungs-Memory und Design Systems mit Freigabe (nur lesen); System und Tools (nur lesen); eigenes Home + TMPDIR unter `data/sandbox/users/<id>`. Nicht: Harnolds Daten, andere Projekte, `/tmp`, das Home des Servers.
+   - Kein Signal/ptrace auf Prozesse außerhalb (also nicht auf Harnold, `/proc/<pid>/environ` gesperrt), `sudo` wirkungslos (no_new_privs), Docker-Ports (2375/2376, DOCKER_HOST) gesperrt.
+   - Env: Harnolds eigene Variablen (Token, Updater, Docker …) fallen weg; Umgebungs-Variablen und Zugangsdaten bleiben. Git-Identität = Konto des Mitglieds, wenn die Umgebung keine setzt.
+   - Claude Code: eigener Config-Ordner je Mitglied (Transkripte anderer unsichtbar), Login als kurzlebiges Access-Token (`CLAUDE_CODE_OAUTH_TOKEN`, nie das Refresh-Token; läuft es ab, frischt das Konto es mit einer Mini-Anfrage auf). Transkripte wandern beim Fortsetzen zwischen Config-Ordnern (geteilte Sessions). Codex: eigenes CODEX_HOME mit Kopie des Logins. Harnold-Agent: Shell und MCP-Server in der Sandbox, Datei-Tools prüfen die Pfade (inkl. Symlinks).
+   - Git, das Harnold selbst ausführt, läuft mit Konten immer in einer Sandbox auf das Projekt (Hooks/Repo-Config können Code ausführen) – für Admins mit lesbaren Git-Zugangsdaten.
+   - Grenzen: Admin-Agents laufen ohne Sandbox und führen in geteilten Projekten auch von Mitgliedern geschriebenen Code aus (npm-Skripte, Hooks). Das Access-Token des Claude-Kontos ist im Agent sichtbar (wie ein API-Key). Netzwerk sonst offen.

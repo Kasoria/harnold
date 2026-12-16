@@ -648,3 +648,6 @@ export type UserGroup = { id: string; name: string; memberIds: string[]; created
 export type AuditEntry = { id: string; at: number; actorId: string | null; actorName: string; action: string; target: string; details: string; ip: string };
 export type OpenInvitation = { kind: "invite" | "reset"; role: "admin" | "member"; note: string; expiresAt: number; email: string | null; name: string | null };
 export type AuthSettings = { requireSecondFactor: boolean; invitationValidityHours: number };
+
+/** Landlock sandbox for members' agents, terminals and git (server with accounts). */
+export type SandboxStatus = { enabled: boolean; available: boolean; abi: number; active: boolean };

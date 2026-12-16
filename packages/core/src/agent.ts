@@ -21,6 +21,9 @@ import { devServerInstructions } from "./dev-servers.ts";
 import { publishFileActivity } from "./file-activity.ts";
 import { agentActors } from "./auth/access.ts";
 import { requireEnvironmentUse } from "./auth/policy.ts";
+import { policyFor, prepareClaudeSandbox, prepareCodexSandbox, sandboxContext, sandboxedEnvironment, sandboxedUserFor, type SandboxPolicy } from "./sandbox.ts";
+import { claudeExecutable } from "./claude-auth.ts";
+import { codexExecutable } from "./codex-auth.ts";
 
 /** A folder inside the chat's repository is used from its worktree instead (same relative place). */
 const throughWorktree = (folderPath: string, session: Session): string => {
@@ -208,6 +211,17 @@ async function turnContextFor(
   const directories = sessionDirectories(session, project);
   const workingDirectory = sessionWorkingDirectory(session, project);
   const fitting = (candidate?: string | null) => (candidate && modelFitsBackend(candidate, backendId) ? candidate : undefined);
+  // A member's agent runs in a sandbox: only its folders, its own home, none of Harnold's secrets.
+  let env = agentSetup.env;
+  let sandbox: SandboxPolicy | null = null;
+  const sandboxedUserId = sandboxedUserFor(agentActors.userIdFor(sessionId));
+  if (sandboxedUserId) {
+    const executable = backendId === "claude-code" ? await claudeExecutable() : backendId === "codex" ? await codexExecutable() : null;
+    sandbox = policyFor(sandboxedUserId, { writable: [workingDirectory, ...directories], projectId: project.id, executables: executable ? [executable] : [] });
+    if (backendId === "claude-code" && executable) ({ policy: sandbox, env } = await prepareClaudeSandbox(sandbox, env, executable, project.id));
+    else if (backendId === "codex") env = prepareCodexSandbox(sandbox, env, project.id);
+    else env = sandboxedEnvironment(env, sandbox, project.id);
+  }
   return {
     backend,
     context: {
@@ -219,8 +233,9 @@ async function turnContextFor(
       permissionMode,
       // The caller's model (composer or unit), then the team member's, the role's, the environment's, then the default.
       model: fitting(model) || fitting(teamAgent?.model) || fitting(roleDefaults.model) || fitting(agentSetup.model) || backend.defaultModel(),
-      env: agentSetup.env,
-      systemPromptAppend: [harnoldSystemAppend(), whereAllowedContext(directories, workingDirectory), worktreeContext(session), folderStore.contextFor(project), teamContextFor(project, session.agentId), environmentStore.contextFor(project.id), designSystemStore.contextFor(project.id, sessionId), memoryNotes.contextFor(project), memoryFiles.contextFor(project)]
+      env,
+      sandbox,
+      systemPromptAppend: [harnoldSystemAppend(), whereAllowedContext(directories, workingDirectory), sandbox ? sandboxContext(sandbox) : "", worktreeContext(session), folderStore.contextFor(project), teamContextFor(project, session.agentId), environmentStore.contextFor(project.id), designSystemStore.contextFor(project.id, sessionId), memoryNotes.contextFor(project), memoryFiles.contextFor(project)]
         .filter(Boolean)
         .join("\n\n"),
     },

@@ -198,9 +198,11 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
     env: input.env,
     signal: input.signal,
     permissionMode: input.permissionMode,
+    // Skills and plugin files stay readable for the in-process file tools.
+    sandbox: input.sandbox ? { ...input.sandbox, readOnly: [...input.sandbox.readOnly, ...agentExtensions.readableRoots(input.project)] } : null,
   };
 
-  const mcp = await connectMcpTools(input.project, sessionId, input.permissionMode);
+  const mcp = await connectMcpTools(input.project, sessionId, input.permissionMode, input.sandbox);
   for (const warning of mcp.warnings) yield { type: "item", payload: { kind: "notice", text: t("MCP-Server nicht verbunden: {0}", warning) } };
   const mcpByName = new Map(mcp.tools.map((tool) => [tool.name, tool]));
   const toolDefinitions: ToolDefinition[] = [

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Loader2, Trash2, X } from "lucide-react";
 import { api, rightsApi } from "@/api";
-import type { AccessLevel, AuditEntry, AuthUser, InvitationShare, Project, ResourceType, UserGroup } from "@/types";
+import type { AccessLevel, AuditEntry, SandboxStatus, AuthUser, InvitationShare, Project, ResourceType, UserGroup } from "@/types";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Combobox } from "@/components/ui/combobox";
 import { OptionSelect } from "@/components/option-select";
@@ -214,6 +215,7 @@ const auditActionLabel = (action: string): string =>
     "group.update": t("Gruppe geändert"),
     "group.delete": t("Gruppe gelöscht"),
     "auth.settings": t("Anmeldung geändert"),
+    "sandbox.update": t("Sandbox geändert"),
   })[action] ?? action;
 
 /** Logins and rights changes, newest first (kept for a year). */
@@ -263,6 +265,41 @@ export function AuditLogView(props: { onError: (unknownError: unknown) => void }
               {loadingMore && <Loader2 className="size-3.5 animate-spin" />} {t("Ältere laden")}
             </Button>
           )}
+        </div>
+      )}
+    </DetailPane>
+  );
+}
+
+/** Sandbox for members: their agents, terminals and git only see their projects and shared folders. */
+export function SandboxSettingsView(props: { onError: (unknownError: unknown) => void }) {
+  const [status, setStatus] = useState<SandboxStatus | null>(null);
+  const { onError } = props;
+  useEffect(() => {
+    rightsApi.sandbox().then(setStatus).catch(onError);
+  }, [onError]);
+  const toggle = (enabled: boolean) => rightsApi.setSandbox(enabled).then(setStatus).catch(onError);
+  return (
+    <DetailPane detailKey="sandbox" title={t("Sandbox")} subtitle={t("Agents, Terminals und Git von Mitgliedern sehen nur ihre Projekte und freigegebenen Ordner.")}>
+      {!status ? (
+        <Loader2 className="size-4 animate-spin text-muted-foreground" />
+      ) : (
+        <div className="grid gap-4 text-[13px]">
+          <label className="flex items-center justify-between gap-4">
+            <span>
+              {t("Sandbox für Mitglieder")}
+              <span className="block text-[11.5px] text-muted-foreground">
+                {t("Kein Zugriff auf Harnolds Daten, andere Projekte, fremde Chats oder Docker. Owner und Admins arbeiten ohne Sandbox.")}
+              </span>
+            </span>
+            <Switch checked={status.enabled} onCheckedChange={(enabled) => void toggle(enabled)} />
+          </label>
+          {!status.available && status.enabled && (
+            <p className="rounded-md border border-destructive/40 px-3 py-2 text-[12.5px] text-destructive">
+              {t("Dieser Server bietet keine Sandbox (Linux mit Landlock nötig). Mitglieder können darum keine Agents, Terminals oder Git nutzen, solange sie eingeschaltet ist.")}
+            </p>
+          )}
+          {!status.enabled && <p className="text-[12.5px] text-muted-foreground">{t("Ausgeschaltet: Die Agents von Mitgliedern können alles auf dem Server lesen. Nur für ein vertrautes Team.")}</p>}
         </div>
       )}
     </DetailPane>

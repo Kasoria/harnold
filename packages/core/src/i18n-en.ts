@@ -256,4 +256,7 @@ export const englishTexts: Record<string, string> = {
   "Ansehen": "View",
   "Nutzen": "Use",
   "Verwalten": "Manage",
+  "Sandbox": "Sandbox",
+  "Mitglieder arbeiten in einer Sandbox, die dieser Server nicht bietet (Linux mit Landlock nötig). Ein Admin kann sie unter Team → Sandbox ausschalten.": "Members work in a sandbox this server doesn't offer (Linux with Landlock required). An admin can switch it off under Team → Sandbox.",
+  "Claude-Konto nicht angemeldet – Einstellungen → Claude": "Claude account not signed in – Settings → Claude",
 };

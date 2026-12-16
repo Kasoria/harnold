@@ -11,6 +11,9 @@ import { agentPluginOptions } from "../plugins.ts";
 import { recordClaudeMcpServers } from "../mcp-discovery.ts";
 import { createHarnoldToolServers, harnoldAutoAllowedToolNames } from "../harnold-tools.ts";
 import { t } from "../i18n.ts";
+import os from "node:os";
+import path from "node:path";
+import { carryClaudeTranscript, sandboxedExecutable } from "../sandbox.ts";
 import { shortTaskName } from "../task-names.ts";
 import { customAutoCompactWindow } from "./auto-compact-window.ts";
 import type { AgentBackend, BackgroundTask, EffortLevel, BackgroundTurnHandler, SessionEventHandler, SteerInput, ContextBreakdown, PermissionMode, PermissionSuggestion, TurnContext, TurnEvent, TurnInput } from "./types.ts";
@@ -180,6 +183,8 @@ function* eventsFor(projectId: string, agentMessage: SDKMessage, turnTracking: T
   }
 }
 
+const claudeConfigDirectoryOf = (env: NodeJS.ProcessEnv) => env.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+
 /** Options a turn and a context check of this session share (same tools, prompt and model, so the numbers match). */
 async function sharedAgentOptions(context: TurnContext): Promise<Options> {
   const { project, sessionId, permissionMode } = context;
@@ -188,8 +193,11 @@ async function sharedAgentOptions(context: TurnContext): Promise<Options> {
   const projectEnvironment = environmentStore.forProject(project.id);
   // A getter: the process outlives the turn and may switch modes live.
   const toolServers = createHarnoldToolServers(project, sessionId, () => liveSessions.get(sessionId)?.permissionMode ?? permissionMode);
+  const executable = await claudeExecutable();
+  if (context.session.agentSessionId) carryClaudeTranscript(context.session.agentSessionId, context.workingDirectory, claudeConfigDirectoryOf(context.env));
   return {
-    pathToClaudeCodeExecutable: await claudeExecutable(),
+    // A member's agent: the same program, started inside the Landlock sandbox.
+    pathToClaudeCodeExecutable: context.sandbox ? sandboxedExecutable(context.sandbox, executable) : executable,
     cwd: context.workingDirectory,
     // The project's environment (accounts, git identity, variables) on top of the provider credentials.
     // Prompt caching stays on: the CLI then reuses the grown conversation prefix instead of re-reading it.
@@ -469,6 +477,7 @@ async function liveSessionFor(input: TurnInput): Promise<LiveSession> {
   const options = await sharedAgentOptions(input);
   const fingerprint = optionsFingerprint(options);
   const wantsFork = input.pendingFork?.mode === "resume";
+  if (wantsFork && input.pendingFork?.mode === "resume") carryClaudeTranscript(input.pendingFork.agentSessionId, input.workingDirectory, claudeConfigDirectoryOf(input.env));
   const existing = liveSessions.get(input.sessionId);
   if (existing && !existing.closed) {
     const sameConversation = !wantsFork && existing.agentSessionId !== null && existing.agentSessionId === input.resumeSessionId;

@@ -2,6 +2,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { t } from "../i18n.ts";
 import { environmentStore } from "../environments.ts";
 import { AccessDeniedError, accessForUser, fullAccess, requireSession, type Access, type AccessLevel, type ResourceType, type SessionAccess } from "./access.ts";
+import { runForRequestUser } from "../sandbox.ts";
 import type { AuthEnv, Principal } from "./routes.ts";
 
 /**
@@ -223,9 +224,11 @@ const rules = ruleTable.map(compileRule);
 const isDataPath = (requestPath: string) => /^\/(api|ws|preview|design-systems|mcp)(\/|$)/.test(requestPath);
 
 /** Runs after authMiddleware: sets `access` and applies the rule of the route. */
-export const accessMiddleware: MiddlewareHandler<AuthEnv> = async (context, next) => {
+export const accessMiddleware: MiddlewareHandler<AuthEnv> = async (context, nextHandler) => {
   const access = accessForPrincipal(context.get("principal"));
   context.set("access", access);
+  // Git and terminals started by this request run in the sandbox when it comes from a member.
+  const next = () => runForRequestUser(access.full ? null : access.userId, nextHandler);
   const requestPath = context.req.path;
   if (access.full || context.req.method === "OPTIONS" || !isDataPath(requestPath)) return next();
   const method = context.req.method === "HEAD" ? "GET" : context.req.method;

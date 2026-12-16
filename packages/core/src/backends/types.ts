@@ -1,3 +1,4 @@
+import type { SandboxPolicy } from "../sandbox.ts";
 import type { Attachment, ChatItemPayload, PendingFork, Project, Session } from "../db.ts";
 import type { AgentRuntimeStatus } from "../agent-runtimes.ts";
 import type { AgentBackendId } from "../agent-backend-settings.ts";
@@ -54,6 +55,8 @@ export type TurnContext = {
   effort?: EffortLevel;
   /** Process env including credentials and the environment's variables. */
   env: NodeJS.ProcessEnv;
+  /** Set when the agent works for a member: its processes run in this Landlock sandbox. */
+  sandbox: SandboxPolicy | null;
   /** Harnold's instructions (memory, design system, team, environment …) for the system prompt. */
   systemPromptAppend: string;
 };

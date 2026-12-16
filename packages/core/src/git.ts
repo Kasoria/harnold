@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { environmentStore } from "./environments.ts";
 import { t } from "./i18n.ts";
+import { gitCommand } from "./sandbox.ts";
 
 /**
  * Git view of a project (status, diff, stage, commit, push/pull) via the git CLI. Runs with the project's
@@ -40,11 +41,13 @@ type ProjectRef = { id: string; path: string };
 
 const gitOutputLimit = 20 * 1024 * 1024;
 
-async function runGit(project: ProjectRef, gitArguments: string[], options: { allowFailure?: boolean; timeoutMs?: number } = {}): Promise<string> {
+async function runGit(project: ProjectRef, gitArguments: string[], options: { allowFailure?: boolean; timeoutMs?: number; writable?: string[] } = {}): Promise<string> {
   try {
-    const { stdout } = await execFileAsync("git", gitArguments, {
+    // With accounts, git runs sandboxed to the project (hooks and repository config can execute code).
+    const { command, args: commandArguments, env } = gitCommand(project.path, gitArguments, { ...process.env, ...environmentStore.variablesForProject(project.id), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" }, options.writable, project.id);
+    const { stdout } = await execFileAsync(command, commandArguments, {
       cwd: project.path,
-      env: { ...process.env, ...environmentStore.variablesForProject(project.id), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      env,
       maxBuffer: gitOutputLimit,
       timeout: options.timeoutMs ?? 15_000,
     });
@@ -119,7 +122,8 @@ export async function gitDiff(project: ProjectRef, filePath: string, staged: boo
   if (!tracked && !staged) {
     // git diff --no-index exits with 1 when there are differences.
     try {
-      await execFileAsync("git", ["diff", "--no-index", "--no-color", "--", "/dev/null", safePath], { cwd: project.path, maxBuffer: gitOutputLimit });
+      const diffCommand = gitCommand(project.path, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", safePath], process.env);
+      await execFileAsync(diffCommand.command, diffCommand.args, { cwd: project.path, env: diffCommand.env, maxBuffer: gitOutputLimit });
       return "";
     } catch (diffResult) {
       return (diffResult as { stdout?: string }).stdout ?? "";
@@ -238,11 +242,13 @@ export async function gitCreateBranch(project: ProjectRef, branchName: string) {
 // --- Worktrees (one per chat, see worktrees.ts) ---
 
 export async function gitAddWorktree(repository: ProjectRef, worktreePath: string, branchName: string) {
-  await runGit(repository, ["worktree", "add", "--quiet", "-b", await validBranchName(repository, branchName), worktreePath, "HEAD"], { timeoutMs: 120_000 });
+  // Created up front, so a sandboxed git only needs this one folder (git accepts an empty target).
+  fs.mkdirSync(worktreePath, { recursive: true });
+  await runGit(repository, ["worktree", "add", "--quiet", "-b", await validBranchName(repository, branchName), worktreePath, "HEAD"], { timeoutMs: 120_000, writable: [worktreePath] });
 }
 
 export async function gitRemoveWorktree(repository: ProjectRef, worktreePath: string) {
-  await runGit(repository, ["worktree", "remove", "--force", worktreePath], { allowFailure: true });
+  await runGit(repository, ["worktree", "remove", "--force", worktreePath], { allowFailure: true, writable: [worktreePath] });
   await runGit(repository, ["worktree", "prune"], { allowFailure: true });
 }
 

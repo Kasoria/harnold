@@ -210,7 +210,7 @@ export const auditLog = {
 // ---------------------------------------------------------------- effective rights
 
 /** Owner of the instance: stands in for the creator of conversations from before user accounts. */
-const instanceOwnerId = (): string | null => {
+export const instanceOwnerId = (): string | null => {
   const row = database.prepare("SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1").get() as Row | undefined;
   return row ? String(row.id) : null;
 };

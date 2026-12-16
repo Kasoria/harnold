@@ -12,6 +12,8 @@ import { ProjectAvatar } from "@/components/project-avatar";
 import { confirmAction } from "@/components/confirm-dialog";
 import { DetailPane, EmptyState, ListRow, MasterDetail, ScreenLayout } from "./screen-layout";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { Combobox } from "@/components/ui/combobox";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 import { toast } from "@/lib/toast";
@@ -126,9 +128,14 @@ function TeamAgentEditor(props: {
           <SavedCheck saved={saved} />
         </Button>
         {props.agent ? (
-          <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={() => void remove()}>
-            <Trash2 className="size-3.5" /> {t("Entfernen")}
-          </Button>
+          <>
+            <ShareButton variant="text" resourceType="agent" resourceId={props.agent.id} name={props.agent.name} access={props.agent.access} />
+            {mayManage(props.agent) && (
+              <Button size="sm" variant="ghost" className="ml-auto text-destructive" onClick={() => void remove()}>
+                <Trash2 className="size-3.5" /> {t("Entfernen")}
+              </Button>
+            )}
+          </>
         ) : (
           <Button size="sm" variant="ghost" onClick={() => props.onDone(null)}>
             {t("Abbrechen")}

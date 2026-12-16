@@ -1,4 +1,5 @@
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { guardTools } from "./auth/tool-guard.ts";
 import { z } from "zod";
 import type { Project } from "./db.ts";
 import { aspectRatios, generateImages, imageConfig } from "./image-generation.ts";
@@ -10,11 +11,11 @@ Bilder: Mit dem Tool generate_image (${mediaServerName}) erzeugst du Bilder (Fot
 `.trim();
 
 /** In-process MCP server for media generation. Not auto-allowed: each call costs money and goes through the permission flow. */
-export function createMediaServer(project: Project) {
+export function createMediaServer(project: Project, sessionId: string) {
   return createSdkMcpServer({
     name: mediaServerName,
     version: "1.0.0",
-    tools: [
+    tools: guardTools([
       tool(
         "generate_image",
         "Erzeugt Bilder per Bild-KI, speichert sie unter assets/generated/ und legt sie auf den Canvas. Liefert die Pfade.",
@@ -32,6 +33,6 @@ export function createMediaServer(project: Project) {
           return { content: [{ type: "text", text: `Erzeugt:\n${imagePaths.join("\n")}` }] };
         },
       ),
-    ],
+    ], project, sessionId),
   });
 }

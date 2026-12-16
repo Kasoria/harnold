@@ -16,6 +16,7 @@ import { config } from "../config.ts";
 import { t } from "../i18n.ts";
 import { authSettings, burnPasswordCheck, invitationStore, normalizeEmail, authSessionStore, userStore, verifyPassword, type AuthSession, type AuthSessionKind, type User, type UserRole } from "./store.ts";
 import { createTotpSecret, totpUri, verifyTotp } from "./totp.ts";
+import { accessChanges, accessLevels, auditLog, groupStore, isAccessLevel, resourceTypes, shareStore, type Access, type ResourceType } from "./access.ts";
 
 /**
  * Who sends a request. "open" = local Core without access token (single user, no login); "token" = HARNOLD_TOKEN
@@ -25,7 +26,7 @@ export type Principal =
   | { kind: "open" }
   | { kind: "token" }
   | { kind: "user"; user: User; session: AuthSession; /** Must set up a second factor first (instance requires one). */ restricted: boolean };
-export type AuthEnv = { Variables: { principal: Principal } };
+export type AuthEnv = { Variables: { principal: Principal; access: Access } };
 
 const sessionCookieName = "harnold_session";
 const authRequired = () => Boolean(config.accessToken);
@@ -49,14 +50,24 @@ function clientIp(context: Context): string {
   return (forwardedFor && (!socketAddress || isPrivateAddress(socketAddress)) ? forwardedFor : socketAddress) || "unknown";
 }
 
+export const clientIpOf = (context: Context) => clientIp(context);
+
+/** Audit log entry for this request (actor = signed-in person, or the given user for login events). */
+function audit(context: Context<AuthEnv>, action: string, target = "", details = "", actor?: User | null): void {
+  const principal = context.get("principal");
+  const actingUser = actor ?? (principal?.kind === "user" ? principal.user : null);
+  auditLog.record({ actorId: actingUser?.id ?? null, actorName: actingUser?.name ?? (principal?.kind === "token" ? t("Zugriffs-Token") : ""), action, target, details, ip: clientIp(context) });
+}
+
 const clientInfo = (context: Context) => ({ userAgent: context.req.header("user-agent") ?? "", ip: clientIp(context) });
 
 const isHttps = (context: Context) =>
   new URL(context.req.url).protocol === "https:" || (context.req.header("x-forwarded-proto") ?? "").split(",")[0].trim() === "https";
 
 /** Browser: httpOnly cookie. Desktop app with a remote Core: the token goes back in the body and is sent as bearer. */
-function issueSession(context: Context<AuthEnv>, user: User, client: AuthSessionKind) {
+function issueSession(context: Context<AuthEnv>, user: User, client: AuthSessionKind, how = "login") {
   const { token, session } = authSessionStore.create(user.id, client, clientInfo(context));
+  audit(context, how, user.email, client === "device" ? "App" : "Browser", user);
   if (client === "browser") {
     setCookie(context, sessionCookieName, token, { httpOnly: true, secure: isHttps(context), sameSite: "Lax", path: "/", maxAge: Math.floor((session.expiresAt - Date.now()) / 1000) });
   }
@@ -185,6 +196,15 @@ export function authErrorResponse(requestError: unknown, context: Context): Resp
 
 // ------------------------------------------------------------------ routes
 
+/** Shares and groups preset on the invitation (resources deleted meanwhile are skipped by the rights checks). */
+function applyInvitationGrants(userId: string, grants: { shares: { resourceType: string; resourceId: string; level: string }[]; groupIds: string[] }): void {
+  for (const share of grants.shares) {
+    if (!(resourceTypes as readonly string[]).includes(share.resourceType) || !isAccessLevel(share.level)) continue;
+    shareStore.add(share.resourceType as ResourceType, share.resourceId, { subjectType: "user", subjectId: userId, level: share.level });
+  }
+  for (const groupId of grants.groupIds) if (groupStore.get(groupId)) groupStore.addMember(groupId, userId);
+}
+
 export function registerAuthRoutes(app: Hono<AuthEnv>): void {
   setInterval(() => {
     pruneExpired();
@@ -213,7 +233,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
       throw new AuthError(t("Token ungültig."));
     }
     const owner = await userStore.create({ email: body.email, name: body.name, password: body.password, role: "owner" });
-    return issueSession(context, owner, body.client);
+    return issueSession(context, owner, body.client, "setup");
   });
 
   app.post("/api/auth/login", async (context) => {
@@ -223,6 +243,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     const passwordOk = candidate?.passwordHash ? await verifyPassword(body.password, candidate.passwordHash) : (await burnPasswordCheck(body.password), false);
     if (!candidate || !passwordOk || candidate.disabled) {
       recordFailure(`ip:${clientIp(context)}`, `account:${normalizeEmail(body.email)}`);
+      audit(context, "login.failed", normalizeEmail(body.email), t("Passwort"));
       throw new AuthError(t("E-Mail oder Passwort falsch."));
     }
     failureBuckets.delete(`account:${normalizeEmail(body.email)}`);
@@ -256,6 +277,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     } else accepted = userStore.useRecoveryCode(user.id, code);
     if (!accepted) {
       recordFailure(`ip:${clientIp(context)}`, `account:${user.email}`);
+      audit(context, "login.failed", user.email, t("Zweiter Faktor"), user);
       pending.attempts += 1;
       if (pending.attempts >= 5) pendingLogins.delete(body.loginId);
       throw new AuthError(t("Code ungültig."));
@@ -302,6 +324,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     }).catch(() => null);
     if (!verification?.verified) {
       recordFailure(`ip:${clientIp(context)}`, `account:${user.email}`);
+      audit(context, "login.failed", user.email, "Passkey", user);
       throw new AuthError(t("Passkey-Anmeldung fehlgeschlagen."));
     }
     userStore.markPasskeyUsed(passkey.id, verification.authenticationInfo.newCounter);
@@ -345,6 +368,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     }
     await userStore.setPassword(user.id, body.newPassword);
     authSessionStore.endAllOf(user.id, session.id);
+    audit(context, "account.password", user.email);
     return context.json({ ok: true });
   });
 
@@ -376,6 +400,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     const secret = userStore.totpSecret(user.id);
     const matchedStep = secret ? verifyTotp(secret, body.code, null) : null;
     if (matchedStep === null) throw new Error(t("Code ungültig."));
+    audit(context, "account.totp.enable", user.email);
     return context.json({ recoveryCodes: userStore.enableTotp(user.id, matchedStep) });
   });
 
@@ -384,6 +409,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     await confirmPassword(context, user, z.object({ password: z.string() }).parse(await context.req.json()).password);
     assertKeepsSecondFactor(user, "totp");
     userStore.disableTotp(user.id);
+    audit(context, "account.totp.disable", user.email);
     return context.json({ ok: true });
   });
 
@@ -487,7 +513,11 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     const target = requireTarget(context.req.param("userId"));
     assertCanManage(actingUser, target);
     const body = z.object({ name: z.string().optional(), role: roleSchema.optional(), disabled: z.boolean().optional() }).parse(await context.req.json());
-    return context.json(userStore.update(target.id, body));
+    const updated = userStore.update(target.id, body);
+    accessChanges.bump();
+    const changes = [body.role && body.role !== target.role ? `${t("Rolle")}: ${target.role} → ${body.role}` : "", body.disabled !== undefined && body.disabled !== target.disabled ? (body.disabled ? t("deaktiviert") : t("aktiviert")) : ""].filter(Boolean);
+    if (changes.length) audit(context, "user.update", target.email, changes.join(", "));
+    return context.json(updated);
   });
 
   app.delete("/api/users/:userId", (context) => {
@@ -495,6 +525,9 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     const target = requireTarget(context.req.param("userId"));
     assertCanManage(actingUser, target);
     userStore.remove(target.id);
+    shareStore.removeSubject("user", target.id);
+    groupStore.removeUser(target.id);
+    audit(context, "user.delete", target.email);
     return context.json({ ok: true });
   });
 
@@ -504,6 +537,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     assertCanManage(actingUser, target);
     const body = z.object({ validityHours: z.number().int().min(1).max(24 * 30).default(24) }).parse(await context.req.json().catch(() => ({})));
     const { token, invitation } = invitationStore.create({ kind: "reset", userId: target.id, validityHours: body.validityHours, createdBy: actingUser?.id ?? "" });
+    audit(context, "user.reset_link", target.email);
     return context.json({ token, expiresAt: invitation.expiresAt });
   });
 
@@ -513,6 +547,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     assertCanManage(actingUser, target);
     userStore.resetSecondFactors(target.id);
     authSessionStore.endAllOf(target.id);
+    audit(context, "user.reset_second_factors", target.email);
     return context.json({ ok: true });
   });
 
@@ -524,14 +559,25 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
     const target = requireTarget(context.req.param("userId"));
     if (target.disabled) throw new Error(t("Konto ist deaktiviert"));
     for (const owner of userStore.list().filter((user) => user.role === "owner")) userStore.update(owner.id, { role: "admin" });
-    return context.json(userStore.update(target.id, { role: "owner" }));
+    const newOwner = userStore.update(target.id, { role: "owner" });
+    accessChanges.bump();
+    audit(context, "user.transfer_ownership", target.email);
+    return context.json(newOwner);
   });
 
   app.post("/api/invitations", async (context) => {
     const { actingUser, actingRole } = requireAdmin(context);
     const body = z
-      .object({ role: roleSchema.default("member"), note: z.string().default(""), validityHours: z.number().int().min(1).max(24 * 365).optional() })
+      .object({
+        role: roleSchema.default("member"),
+        note: z.string().default(""),
+        validityHours: z.number().int().min(1).max(24 * 365).optional(),
+        /** Shares and groups the new person gets right away. */
+        shares: z.array(z.object({ resourceType: z.enum(resourceTypes), resourceId: z.string().min(1), level: z.enum(accessLevels) })).max(200).default([]),
+        groupIds: z.array(z.string()).max(100).default([]),
+      })
       .parse(await context.req.json());
+    for (const groupId of body.groupIds) if (!groupStore.get(groupId)) throw new Error(t("Gruppe nicht gefunden"));
     if (body.role === "admin" && actingRole === "member") throw new AuthError(t("Nur für Admins"), 403);
     const { token, invitation } = invitationStore.create({
       kind: "invite",
@@ -539,7 +585,9 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
       note: body.note,
       validityHours: body.validityHours ?? authSettings.read().invitationValidityHours,
       createdBy: actingUser?.id ?? "",
+      grants: { shares: body.shares, groupIds: body.groupIds },
     });
+    audit(context, "invitation.create", body.note || body.role, `${t("Rolle")}: ${body.role}`);
     return context.json({ token, invitation });
   });
 
@@ -557,6 +605,7 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
   app.put("/api/auth/settings", async (context) => {
     requireAdmin(context);
     const body = z.object({ requireSecondFactor: z.boolean().optional(), invitationValidityHours: z.number().int().min(1).max(24 * 365).optional() }).parse(await context.req.json());
+    if (body.requireSecondFactor !== undefined && body.requireSecondFactor !== authSettings.read().requireSecondFactor) audit(context, "auth.settings", "", `${t("Zweiter Faktor Pflicht")}: ${body.requireSecondFactor ? t("ja") : t("nein")}`);
     return context.json(authSettings.write(body));
   });
 
@@ -588,11 +637,13 @@ export function registerAuthRoutes(app: Hono<AuthEnv>): void {
       invitationStore.markUsed(invitation.id);
       authSessionStore.endAllOf(user.id);
       // With 2FA the reset does not sign in – the second factor is still needed at the login.
+      audit(context, "account.password_reset", user.email, "", user);
       if (user.totpEnabled || user.passkeyCount) return context.json({ ok: true, signInRequired: true });
       return issueSession(context, user, body.client);
     }
     const user = await userStore.create({ email: body.email, name: body.name, password: body.password, role: invitation.role });
     invitationStore.markUsed(invitation.id);
-    return issueSession(context, user, body.client);
+    applyInvitationGrants(user.id, invitation.grants);
+    return issueSession(context, user, body.client, "invitation.accept");
   });
 }

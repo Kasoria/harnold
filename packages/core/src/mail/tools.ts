@@ -4,6 +4,7 @@ import { mailActionStore, mailInboxStore, mailAutonomyLabels, withSignature, typ
 import { createMailTransport } from "./transport.ts";
 import { teamStore } from "../agents.ts";
 import { t } from "../i18n.ts";
+import { agentActors } from "../auth/access.ts";
 
 /**
  * Mail tools for an agent that is bound to a mailbox (the "KI im Postfach" integration). The active mailbox is
@@ -54,7 +55,8 @@ export function createMailTools(sessionId: string) {
       {},
       async () => {
         try {
-          const lines = mailInboxStore.list().map((inbox) => {
+          const access = agentActors.accessFor(sessionId);
+          const lines = mailInboxStore.list().filter((inbox) => access.can("mail_inbox", inbox.id, "view")).map((inbox) => {
             const agentName = inbox.agentId ? (teamStore.get(inbox.agentId)?.name ?? "?") : "Standard-Agent";
             return `${inbox.name} – id ${inbox.id} – Agent ${agentName} – ${inbox.scope === "global" ? "global" : "Projekt"} – ${mailAutonomyLabels[inbox.autonomy]} – ${inbox.enabled ? "aktiv" : "pausiert"}`;
           });

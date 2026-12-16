@@ -29,7 +29,7 @@ database.exec(`
 `);
 
 /** Adds columns to existing databases (CREATE TABLE IF NOT EXISTS does not). */
-function addColumnIfMissing(tableName: string, columnName: string, columnDefinition: string): void {
+export function addColumnIfMissing(tableName: string, columnName: string, columnDefinition: string): void {
   const existingColumns = database.prepare(`PRAGMA table_info(${tableName})`).all().map((row) => String(row.name));
   if (!existingColumns.includes(columnName)) database.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`);
 }
@@ -47,6 +47,9 @@ addColumnIfMissing("sessions", "backend_id", "TEXT");
 addColumnIfMissing("sessions", "directories", "TEXT");
 addColumnIfMissing("sessions", "model", "TEXT");
 addColumnIfMissing("sessions", "worktree", "TEXT");
+// Multi-user: who started the conversation (null = the instance owner / single-user Core) and who else may see it.
+addColumnIfMissing("sessions", "created_by", "TEXT");
+addColumnIfMissing("sessions", "sharing", "TEXT NOT NULL DEFAULT 'private'");
 // Conversation history of Harnold's own agent (other agent programs keep theirs themselves).
 database.exec(`
   CREATE TABLE IF NOT EXISTS agent_messages (
@@ -66,6 +69,8 @@ export type PendingFork =
   | { mode: "resume"; agentSessionId: string; resumeAt: string }
   /** No agent fork point known (older history): the prior conversation goes into the first prompt. */
   | { mode: "transcript"; transcript: string };
+
+export type SessionSharing = "private" | "read" | "write";
 
 export type Session = {
   id: string;
@@ -92,6 +97,10 @@ export type Session = {
   model: string | null;
   /** Own Git worktree of this chat (see worktrees.ts); null = works in the folders directly. */
   worktree: SessionWorktree | null;
+  /** User who started it; null = the instance owner (sessions from before user accounts, access token, single-user Core). */
+  createdBy: string | null;
+  /** Who else sees it: only the creator, the project team reading, or the project team writing too. */
+  sharing: SessionSharing;
   createdAt: number;
   updatedAt: number;
 };
@@ -162,6 +171,8 @@ const mapSession = (row: Row): Session => ({
   directories: row.directories ? (JSON.parse(String(row.directories)) as string[]) : [],
   model: row.model ? String(row.model) : null,
   worktree: row.worktree ? (JSON.parse(String(row.worktree)) as SessionWorktree) : null,
+  createdBy: row.created_by ? String(row.created_by) : null,
+  sharing: row.sharing === "read" || row.sharing === "write" ? row.sharing : "private",
   createdAt: Number(row.created_at),
   updatedAt: Number(row.updated_at),
 });
@@ -221,9 +232,11 @@ export const sessionStore = {
     title: string,
     fork?: { originSessionId: string; originItemId: string; pendingFork: PendingFork | null },
     agentId: string | null = null,
+    createdBy: string | null = null,
   ): Session {
     const now = Date.now();
-    const directories = fork ? (sessionStore.get(fork.originSessionId)?.directories ?? []) : [];
+    const origin = fork ? sessionStore.get(fork.originSessionId) : undefined;
+    const directories = origin?.directories ?? [];
     const session: Session = {
       id: randomUUID(),
       projectId,
@@ -238,15 +251,18 @@ export const sessionStore = {
       taskId: null,
       mailInboxId: null,
       directories,
-      model: fork ? (sessionStore.get(fork.originSessionId)?.model ?? null) : null,
+      model: origin?.model ?? null,
       // A version of a chat keeps working in the chat's worktree.
-      worktree: fork ? (sessionStore.get(fork.originSessionId)?.worktree ?? null) : null,
+      worktree: origin?.worktree ?? null,
+      // A version belongs to the chat it was made from (same creator, same sharing).
+      createdBy: origin ? origin.createdBy : createdBy,
+      sharing: origin?.sharing ?? "private",
       createdAt: now,
       updatedAt: now,
     };
     database
       .prepare(
-        "INSERT INTO sessions (id, project_id, title, fork_origin_session_id, fork_origin_item_id, pending_fork, agent_id, directories, model, worktree, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sessions (id, project_id, title, fork_origin_session_id, fork_origin_item_id, pending_fork, agent_id, directories, model, worktree, created_by, sharing, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         session.id,
@@ -259,6 +275,8 @@ export const sessionStore = {
         directories.length ? JSON.stringify(directories) : null,
         session.model,
         session.worktree ? JSON.stringify(session.worktree) : null,
+        session.createdBy,
+        session.sharing,
         now,
         now,
       );
@@ -288,6 +306,13 @@ export const sessionStore = {
         Date.now(),
         sessionId,
       );
+  },
+  /** Sharing of a conversation and all its versions; does not count as activity (updated_at stays). */
+  setSharing(sessionId: string, sharing: SessionSharing): void {
+    const current = sessionStore.get(sessionId);
+    if (!current) return;
+    const rootId = current.forkOriginSessionId ?? current.id;
+    database.prepare("UPDATE sessions SET sharing = ? WHERE id = ? OR fork_origin_session_id = ?").run(sharing, rootId, rootId);
   },
   listAllWithWorktree(): Session[] {
     return database.prepare("SELECT * FROM sessions WHERE worktree IS NOT NULL").all().map(mapSession);

@@ -18,6 +18,8 @@ import { environmentProviders } from "./environment-providers.ts";
 import { sessionActions } from "./session-actions.ts";
 import { createSetupTools, setupInstructions, setupReadOnlyToolNames } from "./setup-tools.ts";
 import { createTeamTools, teamStore, teamToolNames } from "./agents.ts";
+import { claimForActor, guardTools, toolAccess } from "./auth/tool-guard.ts";
+import { shareStore } from "./auth/access.ts";
 import { createMailTools, mailToolNames } from "./mail/tools.ts";
 import { normalizeBackendId } from "./agent-backend-settings.ts";
 import { mailAutonomyLabels, mailInboxStore } from "./mail/inbox.ts";
@@ -95,7 +97,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
   return createSdkMcpServer({
     name: workspaceServerName,
     version: "1.0.0",
-    tools: [
+    tools: guardTools([
       ...createTeamTools(project, sessionId, permissionMode),
       ...createMailTools(sessionId),
       // ------------------------------------------------------------ Overview
@@ -104,6 +106,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         "Überblick über Harnold: aktuelles Projekt/Session, geltendes Design System, Anzahl Projekte/Tasks/Channels/Integrationen und welche Funktionen eingerichtet sind.",
         {},
         safely(async () => {
+          const access = toolAccess(sessionId);
           const linkedSystem = designSystemStore.resolveFor(project.id, sessionId);
           const claudeStatus = await claudeAuth.status();
           const voiceStatus = voiceConfig.present();
@@ -114,7 +117,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
               `Aktuelle Session: ${sessionStore.get(sessionId)?.title ?? "–"} (id ${sessionId})`,
               `Umgebung hier: ${environmentStore.forProject(project.id)?.name ?? "keine (Standard-Konten des Rechners)"}`,
               `Design System hier: ${linkedSystem ? `${linkedSystem.name} (id ${linkedSystem.id})` : "keins verknüpft"}`,
-              `Projekte: ${projectStore.list().length} · Design Systems: ${designSystemStore.list().length} · Tasks: ${taskStore.list().length} · Channels: ${channelStore.list().length} · Postfächer: ${mailInboxStore.list().length} · MCP-Server: ${mcpServerStore.list().length}`,
+              `Projekte: ${projectStore.list().filter((listed) => access.can("project", listed.id, "view")).length} · Design Systems: ${designSystemStore.list().filter((listed) => access.can("design_system", listed.id, "view")).length} · Tasks: ${taskStore.list().filter((listed) => access.can("task", listed.id, "view")).length} · Channels: ${channelStore.list().filter((listed) => access.can("channel", listed.id, "view")).length} · Postfächer: ${mailInboxStore.list().filter((listed) => access.can("mail_inbox", listed.id, "view")).length} · MCP-Server: ${mcpServerStore.list().length}`,
               `Eingerichtet: Claude ${claudeStatus.ready ? "ja" : "nein"} · Spracherkennung ${voiceStatus.sttReady ? "ja" : "nein"} · Sprachausgabe ${voiceStatus.ttsReady ? "ja" : "nein"} · Bilder ${imageConfig.present().ready ? "ja" : "nein"} · Semantische Memory-Suche ${memoryStatus.embeddingProvider !== "off" ? "ja" : "nein"}`,
               "Details und Ändern: settings_overview / settings_update.",
             ].join("\n"),
@@ -128,7 +131,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         "project_list",
         "Listet alle Projekte in Harnold.",
         {},
-        safely(() => textResult(projectStore.list().map((listedProject) => `${listedProject.name} – id ${listedProject.id} – ${listedProject.path}`).join("\n") || "Keine Projekte.")),
+        safely(() => textResult(projectStore.list().filter((listedProject) => toolAccess(sessionId).can("project", listedProject.id, "view")).map((listedProject) => `${listedProject.name} – id ${listedProject.id} – ${listedProject.path}`).join("\n") || "Keine Projekte.")),
         { annotations: { readOnlyHint: true } },
       ),
       tool(
@@ -139,6 +142,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           textResult(
             environmentStore
               .list()
+              .filter((environment) => toolAccess(sessionId).can("environment", environment.id, "view"))
               .map((environment) =>
                 [
                   `${environment.name} – id ${environment.id}`,
@@ -185,6 +189,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           folderStore.removeOwner("project", targetProject.id);
           closeProjectTerminals(targetProject.id);
           projectStore.remove(targetProject.id);
+          shareStore.removeResource("project", targetProject.id);
           return textResult(`Projekt „${targetProject.name}“ gelöscht.`);
         }),
         { annotations: { destructiveHint: true } },
@@ -236,6 +241,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           const unknownProviders = Object.keys(patch.accounts ?? {}).filter((providerId) => !environmentProviders.some((provider) => provider.id === providerId));
           if (unknownProviders.length) throw new Error(t("Unbekannte Anbieter: {0} – dafür variables nutzen", unknownProviders.join(", ")));
           const environment = environmentStore.save(environmentId, { ...patch, addProjectIds: [...(addProjectIds ?? []), ...(assignCurrentProject ? [project.id] : [])] });
+          if (!environmentId) claimForActor(sessionId, "environment", environment.id);
           return textResult(`Umgebung „${environment.name}“ (id ${environment.id}) gespeichert. Konten: ${environment.accounts.map((account) => account.label).join(", ") || "keine"}. Gilt ab dem nächsten Durchlauf.`);
         }),
       ),
@@ -274,6 +280,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         safely(({ environmentId }) => {
           const environment = environmentStore.get(environmentId);
           environmentStore.remove(environmentId);
+          shareStore.removeResource("environment", environmentId);
           return textResult(`Umgebung „${environment.name}“ gelöscht.`);
         }),
       ),
@@ -282,7 +289,8 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         "Listet Sessions eines Projekts (Standard: aktuelles Projekt), neueste zuerst.",
         { projectId: z.string().optional() },
         safely(({ projectId }) => {
-          const sessions = sessionStore.listByProject(projectId ?? project.id);
+          const access = toolAccess(sessionId);
+          const sessions = sessionStore.listByProject(projectId ?? project.id).filter((listedSession) => access.canSeeSession(listedSession));
           return textResult(sessions.map((session) => `${session.title} – id ${session.id} – zuletzt ${formatTime(session.updatedAt)}`).join("\n") || "Keine Sessions.");
         }),
         { annotations: { readOnlyHint: true } },
@@ -345,6 +353,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           textResult(
             designSystemStore
               .list()
+              .filter((summary) => toolAccess(sessionId).can("design_system", summary.id, "view"))
               .map((summary) => `${summary.name} – id ${summary.id} – ${summary.tokenCount} Tokens – ${summary.links.length} Verknüpfungen`)
               .join("\n") || "Keine Design Systems.",
           ),
@@ -373,6 +382,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         },
         safely(({ name, template, linkTo }) => {
           const createdSystem = designSystemStore.create(name, template ?? "empty");
+          claimForActor(sessionId, "design_system", createdSystem.id);
           const linkedSystem = (linkTo ?? "project") === "none" ? createdSystem : designSystemStore.setLinks(createdSystem.id, [resolveTarget(linkTo === "session" ? "session" : "project")]);
           return textResult(`Angelegt.\n${describeDesignSystem(linkedSystem)}`);
         }),
@@ -421,6 +431,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         { designSystemId: z.string() },
         safely(({ designSystemId }) => {
           designSystemStore.remove(designSystemId);
+          shareStore.removeResource("design_system", designSystemId);
           return textResult("Gelöscht.");
         }),
         { annotations: { destructiveHint: true } },
@@ -435,6 +446,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           textResult(
             taskStore
               .list()
+              .filter((task) => toolAccess(sessionId).can("task", task.id, "view"))
               .map((task) => {
                 const lastRun = taskStore.lastRun(task.id);
                 return `${task.name} – id ${task.id} – Projekt ${projectStore.get(task.projectId)?.name ?? "?"} – "${task.schedule}" – ${task.enabled ? "aktiv" : "pausiert"} – nächster ${formatTime(nextRunOf(task))} – letzter ${lastRun ? `${formatTime(lastRun.startedAt)} (${lastRun.status})` : "–"}`;
@@ -493,6 +505,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
             },
             taskId,
           );
+          if (!taskId) claimForActor(sessionId, "task", savedTask.id);
           scheduleTask(savedTask);
           eventHub.publish({ type: "tasks_changed" });
           return textResult(`Gespeichert: ${savedTask.name} (id ${savedTask.id}), nächster Lauf ${formatTime(nextRunOf(savedTask))}.`);
@@ -515,6 +528,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         safely(({ taskId }) => {
           unscheduleTask(taskId);
           taskStore.remove(taskId);
+          shareStore.removeResource("task", taskId);
           eventHub.publish({ type: "tasks_changed" });
           return textResult("Gelöscht.");
         }),
@@ -526,7 +540,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
         "channel_list",
         "Listet Channels (Telegram, Slack …), über die Harnold erreichbar ist. Einrichten mit Zugangsdaten macht der Nutzer im Channels-Screen.",
         {},
-        safely(() => textResult(channelStore.list().map((channel) => `${channel.name} – ${channel.type} – id ${channel.id} – ${channel.enabled ? "aktiv" : "aus"} – ${channel.scope === "workspace" ? "ganz Harnold" : `Projekt ${projectStore.get(channel.projectId)?.name ?? "?"}`}`).join("\n") || "Keine Channels.")),
+        safely(() => textResult(channelStore.list().filter((channel) => toolAccess(sessionId).can("channel", channel.id, "view")).map((channel) => `${channel.name} – ${channel.type} – id ${channel.id} – ${channel.enabled ? "aktiv" : "aus"} – ${channel.scope === "workspace" ? "ganz Harnold" : `Projekt ${projectStore.get(channel.projectId)?.name ?? "?"}`}`).join("\n") || "Keine Channels.")),
         { annotations: { readOnlyHint: true } },
       ),
       tool(
@@ -541,11 +555,15 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
               : server.scope === "environment"
                 ? `Umgebung ${environmentStore.list().find((environment) => environment.id === server.environmentId)?.name ?? "?"}`
                 : "alle Projekte";
+          const access = toolAccess(sessionId);
+          const serverVisible = (server: McpServer) =>
+            server.scope === "workspace" || (server.scope === "environment" ? Boolean(server.environmentId && access.can("environment", server.environmentId, "use")) : Boolean(server.projectId && access.can("project", server.projectId, "view")));
           const serverLines = mcpServerStore
             .list()
+            .filter(serverVisible)
             .map((server) => `MCP ${server.name} (id ${server.id}) – ${server.transport} – ${scopeLabel(server)} – ${server.enabled ? "aktiv" : "aus"}${activeServerIds.has(server.id) ? " – in diesem Projekt aktiv" : ""}`);
           const skillLines = skillStore.list(project).map((skill) => `Skill ${skill.name} (${skill.scope}) – ${skill.enabled ? "aktiv" : "aus"} – ${skill.description}`);
-          const mailLines = mailInboxStore.list().map((inbox) => `Postfach ${inbox.name} – Agent ${inbox.agentId ? (teamStore.get(inbox.agentId)?.name ?? "?") : "Standard"} – ${mailAutonomyLabels[inbox.autonomy]} – ${inbox.enabled ? "aktiv" : "aus"}`);
+          const mailLines = mailInboxStore.list().filter((inbox) => access.can("mail_inbox", inbox.id, "view")).map((inbox) => `Postfach ${inbox.name} – Agent ${inbox.agentId ? (teamStore.get(inbox.agentId)?.name ?? "?") : "Standard"} – ${mailAutonomyLabels[inbox.autonomy]} – ${inbox.enabled ? "aktiv" : "aus"}`);
           return textResult([...serverLines, ...skillLines, ...mailLines].join("\n") || "Keine Integrationen.");
         }),
         { annotations: { readOnlyHint: true } },
@@ -559,7 +577,7 @@ export function createWorkspaceServer(project: Project, sessionId: string, permi
           return textResult(`${skillName}: ${enabled ? "aktiv" : "aus"}.`);
         }),
       ),
-      ...createSetupTools(project, safely),
-    ],
+      ...createSetupTools(project, sessionId, safely),
+    ], project, sessionId),
   });
 }

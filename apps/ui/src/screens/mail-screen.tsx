@@ -12,6 +12,8 @@ import { StatusDot, type SessionStatus } from "@/components/status-dot";
 import { FormField } from "@/components/form-field";
 import { confirmAction } from "@/components/confirm-dialog";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { Combobox } from "@/components/ui/combobox";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 import { AgentModelPicker } from "@/components/agent-model-picker";
@@ -244,7 +246,8 @@ function MailInboxEditor(props: {
         <Button size="sm" variant="ghost" onClick={() => props.onDone(null)}>
           {t("Abbrechen")}
         </Button>
-        {props.inbox && (
+        {props.inbox && <ShareButton variant="text" resourceType="mail_inbox" resourceId={props.inbox.id} name={props.inbox.name} access={props.inbox.access} />}
+        {props.inbox && mayManage(props.inbox) && (
           <Button
             size="sm"
             variant="ghost"

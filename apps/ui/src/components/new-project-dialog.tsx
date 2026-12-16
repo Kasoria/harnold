@@ -3,6 +3,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
+import { usePermissions } from "@/components/auth/auth-gate";
 
 type NewProjectDialogProps = {
   open: boolean;
@@ -15,6 +16,8 @@ type NewProjectDialogProps = {
 export function NewProjectDialog({ open, onOpenChange, onCreate, environmentName }: NewProjectDialogProps) {
   const [projectName, setProjectName] = useState("");
   const [projectPath, setProjectPath] = useState("");
+  // Choosing a folder on the server is for admins (it opens that folder to the agent).
+  const { isAdmin } = usePermissions();
 
   const submit = (formEvent: React.FormEvent) => {
     formEvent.preventDefault();
@@ -37,11 +40,13 @@ export function NewProjectDialog({ open, onOpenChange, onCreate, environmentName
           </DialogHeader>
           <div className="grid gap-2">
             <Input autoFocus placeholder={t("Name")} value={projectName} onChange={(event) => setProjectName(event.target.value)} />
-            <Input
-              placeholder={t("Vorhandener Ordner (optional, absoluter Pfad)")}
-              value={projectPath}
-              onChange={(event) => setProjectPath(event.target.value)}
-            />
+            {isAdmin && (
+              <Input
+                placeholder={t("Vorhandener Ordner (optional, absoluter Pfad)")}
+                value={projectPath}
+                onChange={(event) => setProjectPath(event.target.value)}
+              />
+            )}
           </div>
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>

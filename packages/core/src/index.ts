@@ -40,7 +40,7 @@ import { agentBackendSettings, isAgentBackendId, normalizeBackendId } from "./ag
 import { agentRoleSettings } from "./agent-roles.ts";
 import { codexAuth, codexSettings } from "./codex-auth.ts";
 import { listDevServers, openDevServer, startPreviewProxy } from "./dev-servers.ts";
-import { attachTerminal, closeProjectTerminals, closeTerminal, createTerminal, listTerminals, terminalAvailable, type TerminalClientMessage } from "./terminal.ts";
+import { attachTerminal, closeProjectTerminals, closeTerminal, createTerminal, listTerminals, terminalAvailable, terminalProjectId, type TerminalClientMessage } from "./terminal.ts";
 import { gitBranches, gitCommit, gitCreateBranch, gitDiff, gitDiscard, gitInit, gitLog, gitPull, gitPush, gitStage, gitStatus, gitSwitch, gitUnstage } from "./git.ts";
 import { listProjectRoots, readRootDirectory, repositoryTopLevel, resolveInsideProjectRoot, resolveProjectRoot } from "./project-roots.ts";
 import { applySessionWorktree, createSessionWorktree, removeSessionWorktree, sessionWorktreeStatus } from "./worktrees.ts";
@@ -63,6 +63,11 @@ import { languageSettings, parseLanguage, runWithLanguage, t } from "./i18n.ts";
 import { expandHomePath } from "./platform.ts";
 import { authErrorResponse, authMiddleware, registerAuthRoutes, type AuthEnv } from "./auth/routes.ts";
 import { authSessionStore } from "./auth/store.ts";
+import { accessChanges, accessForUser, AccessDeniedError, fullAccess, ownerStore, requireSession, shareStore, type Access, type AccessLevel, type ResourceType } from "./auth/access.ts";
+import { accessErrorResponse, accessForPrincipal, accessMiddleware, requireEnvironmentUse } from "./auth/policy.ts";
+import { registerRightsRoutes } from "./auth/rights-routes.ts";
+import { canReceiveEvent } from "./auth/event-filter.ts";
+import type { Context } from "hono";
 
 const app = new Hono<AuthEnv>();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -156,10 +161,22 @@ app.use("*", async (context, next) => {
 
 // --- Auth (only active when HARNOLD_TOKEN is set): access token, user sessions (cookie or device token) ---
 app.use("*", authMiddleware);
+// --- Rights (multi-user): every data route has a rule in auth/policy.ts; members only reach what is shared with them ---
+app.use("*", accessMiddleware);
+
+const accessOf = (context: Context<AuthEnv>): Access => context.get("access") ?? fullAccess;
+/** Signed-in person sending the request; null for the access token / a local Core. */
+const actingUserIdOf = (context: Context<AuthEnv>): string | null => {
+  const principal = context.get("principal");
+  return principal?.kind === "user" ? principal.user.id : null;
+};
+/** The creator of a new resource manages it. */
+const claimOwnership = (context: Context<AuthEnv>, resourceType: ResourceType, resourceId: string) => ownerStore.set(resourceType, resourceId, actingUserIdOf(context));
 
 /** Kept for older desktop apps: passes the auth middleware only when signed in (or no login required). */
 app.get("/api/auth/check", (context) => context.json({ ok: true, tokenRequired: Boolean(config.accessToken) }));
 registerAuthRoutes(app);
+registerRightsRoutes(app);
 
 /** Closes a WebSocket as soon as the user session it was opened with ends (logout, revoked, account disabled). */
 function closeWithAuthSession(principal: AuthEnv["Variables"]["principal"] | undefined, socket: { close: (code?: number, reason?: string) => void }): () => void {
@@ -273,7 +290,7 @@ const redactPaths = (message: string): string => {
 };
 
 app.onError((requestError, context) => {
-  const authResponse = authErrorResponse(requestError, context);
+  const authResponse = authErrorResponse(requestError, context) ?? accessErrorResponse(requestError, context);
   if (authResponse) return authResponse;
   console.error("[api]", requestError);
   // Validation errors are about the request itself – field names are safe and useful.
@@ -291,13 +308,25 @@ const requireProject = (projectId: string) => {
 };
 
 // --- Projects ---
-app.get("/api/projects", (context) => context.json(projectStore.list()));
+app.get("/api/projects", (context) => {
+  const access = accessOf(context);
+  return context.json(projectStore.list().flatMap((project) => {
+    const level = access.levelOf("project", project.id);
+    return level ? [{ ...project, access: level }] : [];
+  }));
+});
 
 app.post("/api/projects", async (context) => {
   const body = z
     .object({ name: z.string().min(1), path: z.string().optional(), environmentId: z.string().nullable().optional() })
     .parse(await context.req.json());
-  return context.json(createProjectRecord(body.name, body.path, body.environmentId));
+  const access = accessOf(context);
+  // A folder of the server's choice opens the whole machine: only admins pick one.
+  if (body.path?.trim()) access.requireAdmin();
+  if (body.environmentId) access.require("environment", body.environmentId, "use");
+  const project = createProjectRecord(body.name, body.path, body.environmentId);
+  claimOwnership(context, "project", project.id);
+  return context.json({ ...project, access: "manage" });
 });
 
 app.put("/api/projects-order", async (context) => {
@@ -326,6 +355,7 @@ app.delete("/api/projects/:projectId", (context) => {
   folderStore.removeOwner("project", context.req.param("projectId"));
   closeProjectTerminals(context.req.param("projectId"));
   projectStore.remove(context.req.param("projectId"));
+  shareStore.removeResource("project", context.req.param("projectId"));
   return context.json({ ok: true });
 });
 
@@ -396,21 +426,26 @@ app.get("/preview/:projectId/*", (context) => {
 });
 
 // --- Sessions ---
-app.get("/api/projects/:projectId/sessions", (context) =>
-  context.json(
-    sessionStore
-      .listByProject(context.req.param("projectId"))
-      .map((session) => ({ ...session, running: agentRuntime.isRunning(session.id) })),
-  ),
-);
+app.get("/api/projects/:projectId/sessions", (context) => {
+  const access = accessOf(context);
+  return context.json(
+    sessionStore.listByProject(context.req.param("projectId")).flatMap((session) => {
+      const sessionAccess = access.sessionAccess(session);
+      return sessionAccess ? [{ ...session, access: sessionAccess, running: agentRuntime.isRunning(session.id) }] : [];
+    }),
+  );
+});
 
 /** "New session" reuses a still empty session of the project instead of piling up empty ones. */
 /** Reuses an unused empty session (switching it to the requested team agent) or creates one. */
-function emptyOrNewSession(projectId: string, agentId: string | null = null) {
+function emptyOrNewSession(projectId: string, agentId: string | null, access: Access) {
   if (agentId && !teamStore.forProject(projectId).some((agent) => agent.id === agentId)) throw new Error(t("Agent gehört nicht zum Team dieses Projekts"));
+  if (agentId) access.require("agent", agentId, "use");
+  const createdBy = access.userId;
   const emptySession = sessionStore
     .listByProject(projectId)
-    .find((session) => !session.agentSessionId && !session.forkOriginSessionId && !agentRuntime.isRunning(session.id) && chatItemStore.list(session.id).length === 0 && !session.title.startsWith("Team · ") && !session.taskId && !session.mailInboxId);
+    // Only one's own empty session is reused.
+    .find((session) => session.createdBy === createdBy && !session.agentSessionId && !session.forkOriginSessionId && !agentRuntime.isRunning(session.id) && chatItemStore.list(session.id).length === 0 && !session.title.startsWith("Team · ") && !session.taskId && !session.mailInboxId);
   if (emptySession) {
     if (emptySession.agentId !== agentId) {
       sessionStore.update(emptySession.id, { agentId });
@@ -418,9 +453,9 @@ function emptyOrNewSession(projectId: string, agentId: string | null = null) {
     }
     return sessionStore.get(emptySession.id)!;
   }
-  const session = sessionStore.create(projectId, "Neue Session", undefined, agentId);
+  const session = sessionStore.create(projectId, "Neue Session", undefined, agentId, createdBy);
   eventHub.publish({ type: "sessions_changed", projectId });
-  return session;
+  return { ...session, access: "manage" as const };
 }
 
 /** Folders added to a chat: absolute, existing, without duplicates (`~` = home). */
@@ -434,20 +469,42 @@ function chatDirectories(requestedDirectories: string[]): string[] {
 
 app.post("/api/projects/:projectId/sessions", async (context) => {
   const body = z.object({ agentId: z.string().nullish() }).parse(await context.req.json().catch(() => ({})));
-  return context.json(emptyOrNewSession(requireProject(context.req.param("projectId")).id, body.agentId ?? null));
+  return context.json(emptyOrNewSession(requireProject(context.req.param("projectId")).id, body.agentId ?? null, accessOf(context)));
 });
 
 // --- Team (several agents per environment) ---
-app.get("/api/team", (context) => context.json(teamStore.list()));
-app.post("/api/team", async (context) => context.json(teamStore.save(teamAgentInputSchema.parse(await context.req.json()))));
-app.put("/api/team/:agentId", async (context) => context.json(teamStore.save(teamAgentInputSchema.parse(await context.req.json()), context.req.param("agentId"))));
+app.get("/api/team", (context) => {
+  const access = accessOf(context);
+  return context.json(teamStore.list().flatMap((agent) => {
+    const level = access.levelOf("agent", agent.id);
+    return level ? [{ ...agent, access: level }] : [];
+  }));
+});
+/** Agents of an environment are created by whoever manages it; workspace-wide ones by admins. */
+const requireAgentHome = (access: Access, environmentId: string | null | undefined) => {
+  if (environmentId) access.require("environment", environmentId, "manage");
+  else access.requireAdmin();
+};
+app.post("/api/team", async (context) => {
+  const agentInput = teamAgentInputSchema.parse(await context.req.json());
+  requireAgentHome(accessOf(context), agentInput.environmentId);
+  const agent = teamStore.save(agentInput);
+  claimOwnership(context, "agent", agent.id);
+  return context.json(agent);
+});
+app.put("/api/team/:agentId", async (context) => {
+  const agentInput = teamAgentInputSchema.parse(await context.req.json());
+  if (agentInput.environmentId !== teamStore.get(context.req.param("agentId"))?.environmentId) requireAgentHome(accessOf(context), agentInput.environmentId);
+  return context.json(teamStore.save(agentInput, context.req.param("agentId")));
+});
 app.delete("/api/team/:agentId", (context) => {
   teamStore.remove(context.req.param("agentId"));
+  shareStore.removeResource("agent", context.req.param("agentId"));
   return context.json({ ok: true });
 });
 
 // --- Quick Chats (no project) ---
-app.post("/api/quick-chats", (context) => context.json(emptyOrNewSession(quickChatProject().id)));
+app.post("/api/quick-chats", (context) => context.json(emptyOrNewSession(quickChatProject().id, null, accessOf(context))));
 
 app.get("/api/settings/quick-chats", (context) => context.json(quickChatSettings.read()));
 app.put("/api/settings/quick-chats", async (context) => {
@@ -479,6 +536,11 @@ app.patch("/api/sessions/:sessionId", async (context) => {
     .object({ title: z.string().min(1).optional(), projectId: z.string().optional(), agentId: z.string().nullable().optional(), directories: z.array(z.string().trim().min(1)).max(20).optional(), model: z.string().nullable().optional() })
     .parse(await context.req.json());
   const sessionId = context.req.param("sessionId");
+  const access = accessOf(context);
+  // Extra folders give the agent the server's files: admins only.
+  if (body.directories) access.requireAdmin();
+  if (body.projectId) access.require("project", body.projectId, "use");
+  if (body.agentId) access.require("agent", body.agentId, "use");
   if (body.title) sessionActions.rename(sessionId, body.title);
   if (body.directories) {
     const session = sessionStore.get(sessionId);
@@ -502,6 +564,16 @@ app.patch("/api/sessions/:sessionId", async (context) => {
   }
   const moveResult = body.projectId ? sessionActions.move(sessionId, body.projectId) : { deferred: false };
   return context.json({ ok: true, ...moveResult });
+});
+
+/** Who else sees a conversation: only its creator, the project team reading, or writing too. */
+app.put("/api/sessions/:sessionId/sharing", async (context) => {
+  const { sharing } = z.object({ sharing: z.enum(["private", "read", "write"]) }).parse(await context.req.json());
+  const session = requireSession(accessOf(context), context.req.param("sessionId"), "manage");
+  sessionStore.setSharing(session.id, sharing);
+  accessChanges.bump();
+  eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
+  return context.json({ ok: true, sharing });
 });
 
 // --- Folders with access (memory levels) ---
@@ -577,6 +649,12 @@ app.post("/api/projects/:projectId/attachments", async (context) => {
   return context.json(attachments);
 });
 
+/** An agent turn uses the project's environment (accounts) and maybe a team agent: both need "use". */
+function assertMayRunAgent(access: Access, session: { projectId: string; agentId: string | null }): void {
+  requireEnvironmentUse(access, session.projectId);
+  if (session.agentId) access.require("agent", session.agentId, "use");
+}
+
 app.post("/api/sessions/:sessionId/messages", async (context) => {
   const body = z
     .object({
@@ -591,14 +669,16 @@ app.post("/api/sessions/:sessionId/messages", async (context) => {
   const sessionId = context.req.param("sessionId");
   const session = sessionStore.get(sessionId);
   if (!session) throw new Error(t("Session nicht gefunden"));
+  assertMayRunAgent(accessOf(context), session);
+  const actingUserId = actingUserIdOf(context);
   // While a turn runs, the message waits in the queue and starts afterwards.
   if (agentRuntime.isRunning(sessionId)) {
     // Like the Claude desktop app: the running turn picks the message up; otherwise it waits in the queue.
     if (agentRuntime.steer({ sessionId, ...body })) return context.json({ ok: true, steered: true });
-    return context.json({ ok: true, queued: agentRuntime.enqueue({ sessionId, ...body }) });
+    return context.json({ ok: true, queued: agentRuntime.enqueue({ sessionId, ...body, actingUserId }) });
   }
   await agentRuntime.assertReady(sessionId); // friendly error when the agent program is missing or not signed in
-  void agentRuntime.runTurn({ sessionId, ...body }).catch((turnError) => console.error("[agent]", turnError));
+  void agentRuntime.runTurn({ sessionId, ...body, actingUserId }).catch((turnError) => console.error("[agent]", turnError));
   return context.json({ ok: true });
 });
 
@@ -637,6 +717,7 @@ app.post("/api/sessions/:sessionId/edit", async (context) => {
     .parse(await context.req.json());
   const session = sessionStore.get(context.req.param("sessionId"));
   if (!session) throw new Error(t("Session nicht gefunden"));
+  assertMayRunAgent(accessOf(context), session);
   await environmentStore.agentSetupFor(session.projectId);
   const editedItem = chatItemStore.list(session.id).find((chatItem) => chatItem.id === body.itemId);
   const forkedSession = sessionActions.forkForEdit(session.id, body.itemId);
@@ -648,6 +729,7 @@ app.post("/api/sessions/:sessionId/edit", async (context) => {
       model: body.model,
       // The edit changes the text; files attached to the original message stay attached.
       attachments: editedItem?.kind === "user_text" ? editedItem.attachments : undefined,
+      actingUserId: actingUserIdOf(context),
     })
     .catch((turnError) => console.error("[agent]", turnError));
   return context.json(forkedSession);
@@ -660,14 +742,16 @@ app.post("/api/sessions/:sessionId/interrupt", (context) => {
 
 // --- Today: what needs attention right now ---
 app.get("/api/today", (context) => {
+  const access = accessOf(context);
   const sessionInfo = (sessionId: string | null) => {
     const session = sessionId ? sessionStore.get(sessionId) : undefined;
-    return session ? { sessionId: session.id, sessionTitle: session.title, projectId: session.projectId, projectName: projectStore.get(session.projectId)?.name ?? "" } : null;
+    return session && access.canSeeSession(session) ? { sessionId: session.id, sessionTitle: session.title, projectId: session.projectId, projectName: projectStore.get(session.projectId)?.name ?? "" } : null;
   };
   const recentSessions = projectStore
     .list()
     // Task runs are shown as task results, not as chats to continue.
-    .flatMap((project) => sessionStore.listByProject(project.id).filter((session) => !session.taskId).slice(0, 3))
+    .filter((project) => access.can("project", project.id, "view"))
+    .flatMap((project) => sessionStore.listByProject(project.id).filter((session) => !session.taskId && access.canSeeSession(session)).slice(0, 3))
     .sort((first, second) => second.updatedAt - first.updatedAt)
     .slice(0, 24)
     .map((session) => ({ ...sessionInfo(session.id)!, updatedAt: session.updatedAt }));
@@ -682,7 +766,7 @@ app.get("/api/today", (context) => {
     }),
     taskResults: taskStore
       .listRecentRuns(Date.now() - 24 * 60 * 60 * 1000)
-      .filter((taskRun) => taskRun.status !== "running")
+      .filter((taskRun) => taskRun.status !== "running" && access.can("task", taskRun.taskId, "view"))
       .slice(0, 5)
       .map((taskRun) => ({ ...taskRun, taskName: taskStore.get(taskRun.taskId)?.name ?? "Task", session: sessionInfo(taskRun.sessionId) })),
     recentSessions,
@@ -693,9 +777,17 @@ app.get("/api/today", (context) => {
 app.post("/api/secret-input/:requestId", async (context) => {
   const body = z.object({ value: z.string().optional() }).parse(await context.req.json());
   const requestId = context.req.param("requestId");
+  requirePendingRequestSession(accessOf(context), requestId);
   const done = body.value?.trim() ? secretInput.submit(requestId, body.value.trim()) : secretInput.cancel(requestId);
   return context.json({ ok: done });
 });
+
+/** Questions/approvals of a running turn are answered by whoever may write in its conversation. */
+function requirePendingRequestSession(access: Access, requestId: string): void {
+  if (access.full) return;
+  const pending = agentRuntime.listPendingPermissions().find((candidate) => candidate.requestId === requestId);
+  if (pending) requireSession(access, pending.sessionId, "write");
+}
 
 app.post("/api/permissions/:requestId", async (context) => {
   const body = z
@@ -707,6 +799,7 @@ app.post("/api/permissions/:requestId", async (context) => {
       message: z.string().max(10_000).optional(),
     })
     .parse(await context.req.json());
+  requirePendingRequestSession(accessOf(context), context.req.param("requestId"));
   return context.json({ ok: agentRuntime.resolvePermission(context.req.param("requestId"), body) });
 });
 
@@ -736,10 +829,26 @@ const presentTask = (task: ReturnType<typeof taskStore.list>[number]) => ({
   lastRun: taskStore.lastRun(task.id) ?? null,
 });
 
-app.get("/api/tasks", (context) => context.json(taskStore.list().map(presentTask)));
+app.get("/api/tasks", (context) => {
+  const access = accessOf(context);
+  return context.json(taskStore.list().flatMap((task) => {
+    const level = access.levelOf("task", task.id);
+    return level ? [{ ...presentTask(task), access: level }] : [];
+  }));
+});
+
+/** A task runs in a project (and maybe as a team agent) on its owner's behalf: both need "use". */
+function requireTaskTargets(access: Access, taskInput: { projectId: string; agentId: string | null }): void {
+  access.require("project", taskInput.projectId, "use");
+  requireEnvironmentUse(access, taskInput.projectId);
+  if (taskInput.agentId) access.require("agent", taskInput.agentId, "use");
+}
 
 app.post("/api/tasks", async (context) => {
-  const task = taskStore.save(taskInputSchema.parse(await context.req.json()));
+  const taskInput = taskInputSchema.parse(await context.req.json());
+  requireTaskTargets(accessOf(context), taskInput);
+  const task = taskStore.save(taskInput);
+  claimOwnership(context, "task", task.id);
   scheduleTask(task);
   eventHub.publish({ type: "tasks_changed" });
   return context.json(presentTask(task));
@@ -748,7 +857,9 @@ app.post("/api/tasks", async (context) => {
 app.put("/api/tasks/:taskId", async (context) => {
   const taskId = context.req.param("taskId");
   if (!taskStore.get(taskId)) throw new Error(t("Task nicht gefunden"));
-  const task = taskStore.save(taskInputSchema.parse(await context.req.json()), taskId);
+  const taskInput = taskInputSchema.parse(await context.req.json());
+  requireTaskTargets(accessOf(context), taskInput);
+  const task = taskStore.save(taskInput, taskId);
   scheduleTask(task);
   eventHub.publish({ type: "tasks_changed" });
   return context.json(presentTask(task));
@@ -757,6 +868,7 @@ app.put("/api/tasks/:taskId", async (context) => {
 app.delete("/api/tasks/:taskId", (context) => {
   unscheduleTask(context.req.param("taskId"));
   taskStore.remove(context.req.param("taskId"));
+  shareStore.removeResource("task", context.req.param("taskId"));
   eventHub.publish({ type: "tasks_changed" });
   return context.json({ ok: true });
 });
@@ -770,6 +882,9 @@ app.get("/api/tasks/:taskId/runs", (context) => context.json(taskStore.listRuns(
 
 // Task results are theirs to clear: a single run (incl. its session) or all finished runs of a task.
 app.delete("/api/task-runs/:runId", (context) => {
+  const taskIdOfRun = taskStore.taskIdOfRun(context.req.param("runId"));
+  if (taskIdOfRun) accessOf(context).require("task", taskIdOfRun, "manage");
+  else accessOf(context).requireAdmin();
   const removed = taskStore.removeRun(context.req.param("runId"));
   if (removed) {
     eventHub.publish({ type: "tasks_changed" });
@@ -804,10 +919,12 @@ const channelInputSchema = z.object({
 });
 
 /** Workspace channels start in Quick Chats; project channels need an existing project. */
-const parseChannelInput = (body: unknown) => {
+const parseChannelInput = (body: unknown, access: Access) => {
   const channelInput = channelInputSchema.parse(body);
   if (channelInput.scope === "workspace") return { ...channelInput, projectId: quickChatProject().id };
   requireProject(channelInput.projectId);
+  access.require("project", channelInput.projectId, "use");
+  requireEnvironmentUse(access, channelInput.projectId);
   return channelInput;
 };
 
@@ -816,10 +933,17 @@ const presentChannel = (channel: ReturnType<typeof channelStore.list>[number]) =
   status: channelManager.statusOf(channel.id),
 });
 
-app.get("/api/channels", (context) => context.json(channelStore.list().map(presentChannel)));
+app.get("/api/channels", (context) => {
+  const access = accessOf(context);
+  return context.json(channelStore.list().flatMap((channel) => {
+    const level = access.levelOf("channel", channel.id);
+    return level ? [{ ...presentChannel(channel), access: level }] : [];
+  }));
+});
 
 app.post("/api/channels", async (context) => {
-  const channel = channelStore.save(parseChannelInput(await context.req.json()));
+  const channel = channelStore.save(parseChannelInput(await context.req.json(), accessOf(context)));
+  claimOwnership(context, "channel", channel.id);
   await channelManager.start(channel.id);
   return context.json(presentChannel(channel));
 });
@@ -827,7 +951,7 @@ app.post("/api/channels", async (context) => {
 app.put("/api/channels/:channelId", async (context) => {
   const channelId = context.req.param("channelId");
   if (!channelStore.get(channelId)) throw new Error(t("Channel nicht gefunden"));
-  const channel = channelStore.save(parseChannelInput(await context.req.json()), channelId);
+  const channel = channelStore.save(parseChannelInput(await context.req.json(), accessOf(context)), channelId);
   await channelManager.start(channel.id);
   return context.json(presentChannel(channel));
 });
@@ -835,6 +959,7 @@ app.put("/api/channels/:channelId", async (context) => {
 app.delete("/api/channels/:channelId", async (context) => {
   await channelManager.stop(context.req.param("channelId"));
   channelStore.remove(context.req.param("channelId"));
+  shareStore.removeResource("channel", context.req.param("channelId"));
   eventHub.publish({ type: "channels_changed" });
   return context.json({ ok: true });
 });
@@ -864,10 +989,28 @@ const presentMailInbox = (inbox: MailInbox) => ({
   createdAt: inbox.createdAt,
 });
 
-app.get("/api/mail", (context) => context.json(mailInboxStore.list().map(presentMailInbox)));
+app.get("/api/mail", (context) => {
+  const access = accessOf(context);
+  return context.json(mailInboxStore.list().flatMap((inbox) => {
+    const level = access.levelOf("mail_inbox", inbox.id);
+    return level ? [{ ...presentMailInbox(inbox), access: level }] : [];
+  }));
+});
+
+/** A mailbox works in a project (or Quick Chats) and maybe as a team agent on its owner's behalf. */
+function requireMailTargets(access: Access, inboxInput: { scope: string; projectId?: string | null; agentId?: string | null }): void {
+  if (inboxInput.scope === "project" && inboxInput.projectId) {
+    access.require("project", inboxInput.projectId, "use");
+    requireEnvironmentUse(access, inboxInput.projectId);
+  }
+  if (inboxInput.agentId) access.require("agent", inboxInput.agentId, "use");
+}
 
 app.post("/api/mail", async (context) => {
-  const inbox = mailInboxStore.save(mailInboxInputSchema.parse(await context.req.json()));
+  const inboxInput = mailInboxInputSchema.parse(await context.req.json());
+  requireMailTargets(accessOf(context), inboxInput);
+  const inbox = mailInboxStore.save(inboxInput);
+  claimOwnership(context, "mail_inbox", inbox.id);
   await mailManager.start(inbox.id);
   return context.json(presentMailInbox(inbox));
 });
@@ -875,7 +1018,9 @@ app.post("/api/mail", async (context) => {
 app.put("/api/mail/:inboxId", async (context) => {
   const inboxId = context.req.param("inboxId");
   if (!mailInboxStore.get(inboxId)) throw new Error(t("Postfach nicht gefunden"));
-  const inbox = mailInboxStore.save(mailInboxInputSchema.parse(await context.req.json()), inboxId);
+  const inboxInput = mailInboxInputSchema.parse(await context.req.json());
+  requireMailTargets(accessOf(context), inboxInput);
+  const inbox = mailInboxStore.save(inboxInput, inboxId);
   await mailManager.start(inbox.id);
   return context.json(presentMailInbox(inbox));
 });
@@ -884,6 +1029,7 @@ app.delete("/api/mail/:inboxId", async (context) => {
   const inboxId = context.req.param("inboxId");
   await mailManager.stop(inboxId);
   mailInboxStore.remove(inboxId);
+  shareStore.removeResource("mail_inbox", inboxId);
   return context.json({ ok: true });
 });
 
@@ -956,15 +1102,40 @@ app.get("/api/memory/search", async (context) =>
   context.json(await memoryIndex.search(context.req.query("q") ?? "", context.req.query("projectId") || null, "all", 30)),
 );
 
-app.get("/api/memory/note", (context) => context.json({ content: memoryNotes.read(readNoteRef(context)) }));
+/**
+ * Memory levels: workspace (everyone reads, admins write), environment of a project (the project's team reads,
+ * whoever manages the environment writes), project (view reads, use writes).
+ */
+function requireMemoryLevel(access: Access, scope: "workspace" | "environment" | "project", projectId: string | null, mode: "read" | "write"): void {
+  if (access.full) return;
+  if (scope === "workspace") {
+    if (mode === "write") access.requireAdmin();
+    return;
+  }
+  if (!projectId) return access.requireAdmin();
+  access.require("project", projectId, scope === "project" && mode === "write" ? "use" : "view");
+  if (scope === "environment" && mode === "write") {
+    const environment = environmentStore.forProject(projectId);
+    if (environment) access.require("environment", environment.id, "manage");
+  }
+}
+
+app.get("/api/memory/note", (context) => {
+  const noteRef = readNoteRef(context);
+  requireMemoryLevel(accessOf(context), noteRef.scope, noteRef.projectId, "read");
+  return context.json({ content: memoryNotes.read(noteRef) });
+});
 
 app.put("/api/memory/note", async (context) => {
   const body = noteRefSchema.extend({ content: z.string() }).parse(await context.req.json());
+  requireMemoryLevel(accessOf(context), body.scope, body.projectId, "write");
   return context.json({ path: await memoryNotes.write(body, body.content) });
 });
 
 app.delete("/api/memory/note", async (context) => {
-  await memoryNotes.remove(readNoteRef(context));
+  const noteRef = readNoteRef(context);
+  requireMemoryLevel(accessOf(context), noteRef.scope, noteRef.projectId, "write");
+  await memoryNotes.remove(noteRef);
   return context.json({ ok: true });
 });
 
@@ -978,6 +1149,7 @@ app.get("/api/memory/files", (context) => context.json(memoryFiles.list(memoryPr
 
 app.post("/api/memory/files", async (context) => {
   const scope = z.enum(["project", "environment", "workspace"]).parse(context.req.query("scope"));
+  requireMemoryLevel(accessOf(context), scope, context.req.query("projectId") || null, "write");
   const project = memoryProjectOf(context.req.query("projectId"));
   const formBody = await context.req.parseBody({ all: true });
   const uploadedFiles = [formBody.files].flat().filter((entry): entry is File => entry instanceof File);
@@ -989,6 +1161,7 @@ app.post("/api/memory/files", async (context) => {
 
 app.get("/api/memory/files/raw", (context) => {
   const fileRef = readMemoryFileRef(context);
+  requireMemoryLevel(accessOf(context), fileRef.scope, fileRef.projectId, "read");
   const absolutePath = memoryFiles.absolutePath(fileRef.scope, memoryProjectOf(fileRef.projectId), fileRef.path);
   const contentType = mimeTypesByExtension[path.extname(absolutePath).toLowerCase()] ?? "application/octet-stream";
   return context.body(fs.readFileSync(absolutePath), 200, { "content-type": contentType, "cache-control": "no-store" });
@@ -996,6 +1169,7 @@ app.get("/api/memory/files/raw", (context) => {
 
 app.delete("/api/memory/files", (context) => {
   const fileRef = readMemoryFileRef(context);
+  requireMemoryLevel(accessOf(context), fileRef.scope, fileRef.projectId, "write");
   memoryFiles.remove(fileRef.scope, memoryProjectOf(fileRef.projectId), fileRef.path);
   return context.json({ ok: true });
 });
@@ -1006,9 +1180,29 @@ app.post("/api/memory/reindex", async (context) => {
 });
 
 // --- Files Harnold created (attachments, generated images, memory files) ---
-app.get("/api/files", (context) => context.json(managedFiles.list()));
+/** File ids are `<scope>|<owner id>|<path>`: the owner is the project, the environment or "" (workspace). */
+function requireManagedFile(access: Access, fileId: string, mode: "read" | "write"): void {
+  if (access.full) return;
+  const [scope, ownerId] = fileId.split("|");
+  if (scope === "project") access.require("project", ownerId, mode === "read" ? "view" : "use");
+  else if (scope === "environment") access.require("environment", ownerId, mode === "read" ? "use" : "manage");
+  else if (mode === "write") access.requireAdmin();
+}
+
+app.get("/api/files", (context) => {
+  const access = accessOf(context);
+  return context.json(managedFiles.list().filter((file) => {
+    try {
+      requireManagedFile(access, file.id, "read");
+      return true;
+    } catch {
+      return false;
+    }
+  }));
+});
 
 app.get("/api/files/raw", (context) => {
+  requireManagedFile(accessOf(context), context.req.query("id") ?? "", "read");
   const absolutePath = resolveManagedFile(context.req.query("id") ?? "");
   const contentType = mimeTypesByExtension[path.extname(absolutePath).toLowerCase()] ?? "application/octet-stream";
   return context.body(fs.readFileSync(absolutePath), 200, { "content-type": contentType, "cache-control": "no-store" });
@@ -1016,6 +1210,7 @@ app.get("/api/files/raw", (context) => {
 
 app.post("/api/files/delete", async (context) => {
   const body = z.object({ fileIds: z.array(z.string().min(1)).min(1).max(5000) }).parse(await context.req.json());
+  for (const fileId of body.fileIds) requireManagedFile(accessOf(context), fileId, "write");
   const removedCount = managedFiles.remove(body.fileIds);
   eventHub.publish({ type: "memory_changed", projectId: null });
   return context.json({ removedCount });
@@ -1023,6 +1218,8 @@ app.post("/api/files/delete", async (context) => {
 
 app.post("/api/files/to-memory", async (context) => {
   const body = z.object({ fileId: z.string().min(1), scope: z.enum(["project", "environment", "workspace"]), projectId: z.string().nullable() }).parse(await context.req.json());
+  requireManagedFile(accessOf(context), body.fileId, "read");
+  requireMemoryLevel(accessOf(context), body.scope, body.projectId, "write");
   const savedFile = managedFiles.copyToMemory(body.fileId, body.scope, body.projectId ? requireProject(body.projectId) : null);
   eventHub.publish({ type: "memory_changed", projectId: body.projectId });
   return context.json(savedFile);
@@ -1031,11 +1228,27 @@ app.post("/api/files/to-memory", async (context) => {
 // --- Design systems ---
 const designSystemLinkSchema = z.object({ targetType: z.enum(["project", "session"]), targetId: z.string().min(1) });
 
-app.get("/api/design-systems", (context) => context.json(designSystemStore.list()));
+app.get("/api/design-systems", (context) => {
+  const access = accessOf(context);
+  return context.json(designSystemStore.list().flatMap((designSystem) => {
+    const level = access.levelOf("design_system", designSystem.id);
+    return level ? [{ ...designSystem, access: level }] : [];
+  }));
+});
+
+/** Linking a system to a project changes that project (use); to a conversation, that conversation (manage). */
+function requireLinkTargets(access: Access, links: { targetType: "project" | "session"; targetId: string }[]): void {
+  for (const link of links) {
+    if (link.targetType === "project") access.require("project", link.targetId, "use");
+    else requireSession(access, link.targetId, "manage");
+  }
+}
 
 app.post("/api/design-systems", async (context) => {
   const body = z.object({ name: z.string().trim().min(1), template: z.enum(["starter", "empty"]).default("starter"), links: z.array(designSystemLinkSchema).default([]) }).parse(await context.req.json());
+  requireLinkTargets(accessOf(context), body.links);
   const createdSystem = designSystemStore.create(body.name, body.template);
+  claimOwnership(context, "design_system", createdSystem.id);
   return context.json(body.links.length ? designSystemStore.setLinks(createdSystem.id, body.links) : createdSystem);
 });
 
@@ -1048,6 +1261,7 @@ app.put("/api/design-systems/:designSystemId", async (context) => {
 
 app.delete("/api/design-systems/:designSystemId", (context) => {
   designSystemStore.remove(context.req.param("designSystemId"));
+  shareStore.removeResource("design_system", context.req.param("designSystemId"));
   return context.json({ ok: true });
 });
 
@@ -1058,29 +1272,76 @@ app.put("/api/design-systems/:designSystemId/tokens", async (context) => {
 
 app.put("/api/design-systems/:designSystemId/links", async (context) => {
   const body = z.object({ links: z.array(designSystemLinkSchema) }).parse(await context.req.json());
+  // Every link added or removed touches its target.
+  const linkKey = (link: { targetType: string; targetId: string }) => `${link.targetType}:${link.targetId}`;
+  const currentLinks = designSystemStore.list().find((designSystem) => designSystem.id === context.req.param("designSystemId"))?.links ?? [];
+  const currentKeys = new Set(currentLinks.map(linkKey));
+  const nextKeys = new Set(body.links.map(linkKey));
+  requireLinkTargets(accessOf(context), [...body.links.filter((link) => !currentKeys.has(linkKey(link))), ...currentLinks.filter((link) => !nextKeys.has(linkKey(link)))]);
   return context.json(designSystemStore.setLinks(context.req.param("designSystemId"), body.links));
 });
 
 // Raw files (component thumbnails); components link ../tokens.css relatively.
 app.get("/design-systems/:designSystemId/*", (context) => {
   const relativePath = decodeURIComponent(context.req.path.split("/").slice(3).join("/"));
-  const absolutePath = designSystemStore.resolveFile(context.req.param("designSystemId"), relativePath);
+  const access = accessOf(context);
+  const designSystemId = context.req.param("designSystemId");
+  // Shared with the person, or linked to a project they see (project previews load its files).
+  if (!access.can("design_system", designSystemId, "view")) {
+    const links = designSystemStore.list().find((designSystem) => designSystem.id === designSystemId)?.links ?? [];
+    const linkedVisible = links.some((link) => (link.targetType === "project" ? access.can("project", link.targetId, "view") : Boolean(sessionStore.get(link.targetId) && access.canSeeSession(sessionStore.get(link.targetId)!))));
+    if (!linkedVisible) return context.text("Nicht gefunden", 404);
+  }
+  const absolutePath = designSystemStore.resolveFile(designSystemId, relativePath);
   if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) return context.text("Nicht gefunden", 404);
   const contentType = mimeTypesByExtension[path.extname(absolutePath).toLowerCase()] ?? "application/octet-stream";
   return context.body(fs.readFileSync(absolutePath), 200, { "content-type": contentType, "cache-control": "no-store" });
 });
 
 // --- Environments ---
-app.get("/api/environments", (context) => context.json(environmentStore.list()));
+app.get("/api/environments", (context) => {
+  const access = accessOf(context);
+  return context.json(environmentStore.list().flatMap((environment) => {
+    const level = access.levelOf("environment", environment.id);
+    if (!level) return [];
+    if (level === "manage") return [{ ...environment, access: level as AccessLevel }];
+    // Values are for those who manage the environment; users see which accounts exist.
+    return [{
+      ...environment,
+      access: level as AccessLevel,
+      sshKeyPath: environment.sshKeyPath ? "…" : "",
+      accounts: environment.accounts.map((account) => ({ ...account, values: Object.fromEntries(Object.keys(account.values).map((key) => [key, ""])) })),
+      variables: environment.variables.map((variable) => ({ ...variable, value: "" })),
+      projectIds: environment.projectIds.filter((projectId) => access.can("project", projectId, "view")),
+    }];
+  }));
+});
 app.get("/api/environment-providers", (context) => context.json(presentProviders()));
 app.post("/api/environments/:environmentId/import", async (context) => {
   const result = await environmentStore.importCurrent(context.req.param("environmentId"), {});
   return context.json(result);
 });
-app.post("/api/environments", async (context) => context.json(environmentStore.create(environmentInputSchema.parse(await context.req.json()))));
-app.put("/api/environments/:environmentId", async (context) =>
-  context.json(environmentStore.update(context.req.param("environmentId"), environmentInputSchema.parse(await context.req.json()))),
-);
+/** An environment's project list moves projects in and out: each of them needs "manage". */
+function requireEnvironmentProjects(access: Access, environmentId: string | null, projectIds: string[]): void {
+  if (access.admin) return;
+  const current = new Set(environmentId ? environmentStore.get(environmentId).projectIds : []);
+  const next = new Set(projectIds);
+  for (const projectId of [...projectIds.filter((candidate) => !current.has(candidate)), ...[...current].filter((candidate) => !next.has(candidate))]) {
+    access.require("project", projectId, "manage");
+  }
+}
+app.post("/api/environments", async (context) => {
+  const environmentInput = environmentInputSchema.parse(await context.req.json());
+  requireEnvironmentProjects(accessOf(context), null, environmentInput.projectIds);
+  const environment = environmentStore.create(environmentInput);
+  claimOwnership(context, "environment", environment.id);
+  return context.json(environment);
+});
+app.put("/api/environments/:environmentId", async (context) => {
+  const environmentInput = environmentInputSchema.parse(await context.req.json());
+  requireEnvironmentProjects(accessOf(context), context.req.param("environmentId"), environmentInput.projectIds);
+  return context.json(environmentStore.update(context.req.param("environmentId"), environmentInput));
+});
 app.patch("/api/environments/:environmentId", async (context) => {
   const body = z.object({ icon: z.string().trim().max(40).nullable() }).parse(await context.req.json());
   return context.json(environmentStore.setIcon(context.req.param("environmentId"), body.icon));
@@ -1091,18 +1352,24 @@ app.delete("/api/environments/:environmentId", (context) => {
   environmentStore.remove(context.req.param("environmentId"));
   mcpServerStore.removeForEnvironment(context.req.param("environmentId"));
   folderStore.removeOwner("environment", context.req.param("environmentId"));
+  shareStore.removeResource("environment", context.req.param("environmentId"));
   return context.json({ ok: true });
 });
 app.post("/api/environments/:environmentId/check", async (context) => context.json(await environmentStore.checkAccounts(context.req.param("environmentId"))));
 app.put("/api/projects/:projectId/environment", async (context) => {
   const body = z.object({ environmentId: z.string().nullable() }).parse(await context.req.json());
+  if (body.environmentId) accessOf(context).require("environment", body.environmentId, "use");
   environmentStore.assignProject(requireProject(context.req.param("projectId")).id, body.environmentId);
   return context.json({ ok: true });
 });
 
 // --- Claude connection ---
 /** Claude login of the workspace (default) or of an environment with its own Claude account (?environmentId= / body). */
-const claudeProfileOf = (environmentId: string | undefined | null) => {
+const claudeProfileOf = (environmentId: string | undefined | null, access?: Access) => {
+  if (access) {
+    if (environmentId) access.require("environment", environmentId, "manage");
+    else access.requireAdmin();
+  }
   if (!environmentId) return defaultClaudeProfile;
   environmentStore.get(environmentId); // throws when unknown
   return claudeProfileForEnvironment(environmentId);
@@ -1226,20 +1493,20 @@ app.post("/api/claude/login", async (context) => {
   const body = z
     .object({ method: z.enum(["claudeai", "console"]).default("claudeai"), environmentId: z.string().nullish() })
     .parse(await context.req.json().catch(() => ({})));
-  return context.json(await claudeAuth.startLogin(body.method, claudeProfileOf(body.environmentId)));
+  return context.json(await claudeAuth.startLogin(body.method, claudeProfileOf(body.environmentId, accessOf(context))));
 });
 
 app.post("/api/claude/login/code", async (context) => {
   const body = z.object({ code: z.string().trim().min(1), environmentId: z.string().nullish() }).parse(await context.req.json());
-  return context.json(await claudeAuth.submitLoginCode(body.code, claudeProfileOf(body.environmentId)));
+  return context.json(await claudeAuth.submitLoginCode(body.code, claudeProfileOf(body.environmentId, accessOf(context))));
 });
 
 app.post("/api/claude/login/cancel", async (context) => {
-  claudeAuth.cancelLogin(claudeProfileOf(await readEnvironmentId(context)));
+  claudeAuth.cancelLogin(claudeProfileOf(await readEnvironmentId(context), accessOf(context)));
   return context.json({ ok: true });
 });
 
-app.post("/api/claude/logout", async (context) => context.json(await claudeAuth.logout(claudeProfileOf(await readEnvironmentId(context)))));
+app.post("/api/claude/logout", async (context) => context.json(await claudeAuth.logout(claudeProfileOf(await readEnvironmentId(context), accessOf(context)))));
 
 // --- Image generation ---
 app.get("/api/settings/images", (context) => context.json(imageConfig.present()));
@@ -1258,7 +1525,32 @@ app.post("/api/projects/:projectId/images", async (context) => {
 });
 
 // --- Integrations ---
-app.get("/api/mcp-servers", (context) => context.json(mcpServerStore.list().map(toPublicMcpServer)));
+/** Workspace servers: everyone sees them, admins change them; environment/project servers follow that resource. */
+function mcpServerLevel(access: Access, server: { scope: string; projectId: string | null; environmentId: string | null }): "view" | "manage" | null {
+  if (access.full || access.admin) return "manage";
+  if (server.scope === "workspace") return "view";
+  const [resourceType, resourceId] = server.scope === "environment" ? (["environment", server.environmentId] as const) : (["project", server.projectId] as const);
+  if (!resourceId) return null;
+  if (access.can(resourceType, resourceId, "manage")) return "manage";
+  return access.can(resourceType, resourceId, resourceType === "environment" ? "use" : "view") ? "view" : null;
+}
+const requireMcpServerManage = (access: Access, server: { scope: string; projectId: string | null; environmentId: string | null }) => {
+  if (mcpServerLevel(access, server) !== "manage") throw new AccessDeniedError();
+};
+const existingMcpServer = (access: Access, serverId: string) => {
+  const server = mcpServerStore.get(serverId);
+  if (!server) throw new Error(t("Server nicht gefunden"));
+  requireMcpServerManage(access, server);
+  return server;
+};
+
+app.get("/api/mcp-servers", (context) => {
+  const access = accessOf(context);
+  return context.json(mcpServerStore.list().flatMap((server) => {
+    const level = mcpServerLevel(access, server);
+    return level ? [{ ...toPublicMcpServer(server), access: level }] : [];
+  }));
+});
 
 app.get("/api/mcp-servers/external", (context) => context.json(discoverExternalMcpServers(projectStore.get(context.req.query("projectId") ?? "") ?? null)));
 app.post("/api/mcp-servers/import", async (context) => {
@@ -1271,34 +1563,37 @@ app.post("/api/mcp-servers/import", async (context) => {
 
 app.post("/api/mcp-servers", async (context) => {
   const serverInput = mcpServerInputSchema.parse(await context.req.json());
+  requireMcpServerManage(accessOf(context), serverInput);
   return context.json(toPublicMcpServer(mcpServerStore.save(serverInput)));
 });
 
 app.put("/api/mcp-servers/:serverId", async (context) => {
   const serverInput = mcpServerInputSchema.parse(await context.req.json());
+  existingMcpServer(accessOf(context), context.req.param("serverId"));
+  requireMcpServerManage(accessOf(context), serverInput);
   return context.json(toPublicMcpServer(mcpServerStore.save(serverInput, context.req.param("serverId"))));
 });
 
 app.delete("/api/mcp-servers/:serverId", (context) => {
+  existingMcpServer(accessOf(context), context.req.param("serverId"));
   mcpServerStore.remove(context.req.param("serverId"));
   return context.json({ ok: true });
 });
 
 app.post("/api/mcp-servers/:serverId/test", async (context) => {
-  const server = mcpServerStore.get(context.req.param("serverId"));
-  if (!server) throw new Error(t("Server nicht gefunden"));
+  const server = existingMcpServer(accessOf(context), context.req.param("serverId"));
   return context.json(await testMcpServer(server));
 });
 
 /** Starts the OAuth sign-in; `callbackBase` is the Core address as the user's browser reaches it. */
 app.post("/api/mcp-servers/:serverId/oauth", async (context) => {
-  const server = mcpServerStore.get(context.req.param("serverId"));
-  if (!server) throw new Error(t("Server nicht gefunden"));
+  const server = existingMcpServer(accessOf(context), context.req.param("serverId"));
   const body = z.object({ callbackBase: z.string().regex(/^https?:\/\/[^/]+$/) }).parse(await context.req.json());
   return context.json(await mcpOAuth.start(server, `${body.callbackBase}${mcpOAuthCallbackPath}`));
 });
 
 app.delete("/api/mcp-servers/:serverId/oauth", (context) => {
+  existingMcpServer(accessOf(context), context.req.param("serverId"));
   mcpOAuth.disconnect(context.req.param("serverId"));
   return context.json({ ok: true });
 });
@@ -1322,6 +1617,11 @@ app.get(mcpOAuthCallbackPath, async (context) => {
 
 const skillScopeSchema = z.enum(["user", "project"]);
 const projectForSkill = (scope: "user" | "project", projectId: string | undefined | null) => (scope === "project" ? requireProject(projectId ?? "") : null);
+/** Workspace skills: admins; a project's skills: whoever manages the project. */
+const requireSkillWrite = (access: Access, scope: "user" | "project", projectId: string | null) => {
+  if (scope === "project" && projectId) access.require("project", projectId, "manage");
+  else access.requireAdmin();
+};
 
 app.get("/api/skills", (context) => {
   const projectId = context.req.query("projectId");
@@ -1332,6 +1632,7 @@ app.post("/api/skills", async (context) => {
   const body = z
     .object({ scope: skillScopeSchema, projectId: z.string().nullable(), name: z.string(), description: z.string().min(1), instructions: z.string() })
     .parse(await context.req.json());
+  requireSkillWrite(accessOf(context), body.scope, body.projectId);
   skillStore.create(body.scope, projectForSkill(body.scope, body.projectId), body.name, body.description, body.instructions);
   return context.json({ ok: true });
 });
@@ -1343,6 +1644,7 @@ app.get("/api/skills/file", (context) => {
 
 app.put("/api/skills/file", async (context) => {
   const body = z.object({ scope: skillScopeSchema, projectId: z.string().nullable(), path: z.string(), content: z.string() }).parse(await context.req.json());
+  requireSkillWrite(accessOf(context), body.scope, body.projectId);
   skillStore.write(body.scope, projectForSkill(body.scope, body.projectId), body.path, body.content);
   return context.json({ ok: true });
 });
@@ -1449,17 +1751,35 @@ app.post("/api/projects/:projectId/terminals", async (context) => {
   const request = z.object({ cols: z.number().int().min(2).max(1000).default(100), rows: z.number().int().min(2).max(500).default(30), root: z.string().optional() }).parse(await context.req.json().catch(() => ({})));
   return context.json(createTerminal(project, request, resolveProjectRoot(project, request.root)));
 });
-app.delete("/api/terminals/:terminalId", (context) => context.json({ ok: closeTerminal(context.req.param("terminalId")) }));
+/** A terminal is a shell in a project with its environment's accounts. */
+function requireTerminal(access: Access, terminalId: string): void {
+  if (access.full) return;
+  const projectId = terminalProjectId(terminalId);
+  if (!projectId) return access.requireAdmin();
+  access.require("project", projectId, "use");
+  requireEnvironmentUse(access, projectId);
+}
+app.delete("/api/terminals/:terminalId", (context) => {
+  requireTerminal(accessOf(context), context.req.param("terminalId"));
+  return context.json({ ok: closeTerminal(context.req.param("terminalId")) });
+});
 app.get(
   "/ws/terminals/:terminalId",
   upgradeWebSocket((context) => {
     const terminalId = context.req.param("terminalId") ?? "";
     const principal = context.get("principal");
+    let terminalAllowed = true;
+    try {
+      requireTerminal(accessOf(context), terminalId);
+    } catch {
+      terminalAllowed = false;
+    }
     let connection: ReturnType<typeof attachTerminal> = null;
     let stopWatchingSession: (() => void) | undefined;
     return {
       onOpen(_openEvent, socket) {
         stopWatchingSession = closeWithAuthSession(principal, socket);
+        if (!terminalAllowed) return socket.close(4403, "forbidden");
         connection = attachTerminal(terminalId, (message) => socket.send(JSON.stringify(message)));
         if (!connection) socket.close(4404, "terminal not found");
       },
@@ -1496,7 +1816,11 @@ app.get(
     return {
       onOpen(_openEvent, socket) {
         stopWatchingSession = closeWithAuthSession(principal, socket);
-        unsubscribe = eventHub.subscribe((serverEvent) => socket.send(JSON.stringify(serverEvent)));
+        // Live events only for what the person may see (rights are re-read when they change).
+        const receives = canReceiveEvent(() => accessForPrincipal(principal));
+        unsubscribe = eventHub.subscribe((serverEvent) => {
+          if (receives(serverEvent)) socket.send(JSON.stringify(serverEvent));
+        });
         // Heartbeat: lets the UI notice a half-dead connection (proxy/NAT dropped it silently) and reconnect.
         heartbeatTimer = setInterval(() => {
           try { socket.send('{"type":"heartbeat"}'); } catch { /* socket already closing */ }

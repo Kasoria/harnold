@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Link2, Loader2, Mail, Plus, Settings2, ShieldCheck, Trash2, UserRound } from "lucide-react";
-import { authApi, invitationLink } from "@/api";
-import type { AuthSettings, AuthUser, UserInvitation, UserRole } from "@/types";
+import { Check, Copy, Link2, Loader2, Mail, Plus, ScrollText, Settings2, ShieldCheck, Trash2, UserRound, Users } from "lucide-react";
+import { authApi, invitationLink, rightsApi } from "@/api";
+import type { AuthSettings, AuthUser, InvitationShare, UserGroup, UserInvitation, UserRole } from "@/types";
+import { AuditLogView, GroupDetail, InvitePresets, PersonAccessSummary } from "./people-rights";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -60,11 +61,14 @@ function InviteForm(props: { settings: AuthSettings; canInviteAdmins: boolean; o
   const [validityHours, setValidityHours] = useState(String(props.settings.invitationValidityHours));
   const [created, setCreated] = useState<{ url: string; expiresAt: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [presets, setPresets] = useState<{ shares: InvitationShare[]; groupIds: string[] }>({ shares: [], groupIds: [] });
 
   const create = async () => {
     setBusy(true);
     try {
-      const { token, invitation } = await authApi.createInvitation({ role, note, validityHours: Number(validityHours) });
+      // Admins see everything anyway: presets only matter for members.
+      const grants = role === "member" ? presets : { shares: [], groupIds: [] };
+      const { token, invitation } = await authApi.createInvitation({ role, note, validityHours: Number(validityHours), ...grants });
       setCreated({ url: invitationLink("invite", token), expiresAt: invitation.expiresAt });
       props.onCreated();
     } catch (createError) {
@@ -85,6 +89,7 @@ function InviteForm(props: { settings: AuthSettings; canInviteAdmins: boolean; o
           onClick={() => {
             setCreated(null);
             setNote("");
+            setPresets({ shares: [], groupIds: [] });
           }}
         >
           <Plus className="size-3.5" /> {t("Weitere Einladung")}
@@ -116,6 +121,7 @@ function InviteForm(props: { settings: AuthSettings; canInviteAdmins: boolean; o
           <OptionSelect className="w-full" options={validityOptionsWith(props.settings.invitationValidityHours)} value={validityHours} onValueChange={setValidityHours} />
         </FormField>
       </div>
+      {role === "member" && <InvitePresets shares={presets.shares} groupIds={presets.groupIds} onChange={setPresets} />}
       <Button type="submit" size="sm" className="justify-self-start" disabled={busy}>
         {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Link2 className="size-3.5" />} {t("Link erstellen")}
       </Button>
@@ -207,6 +213,11 @@ function PersonDetail(props: { person: AuthUser; actingUser: AuthUser | null; on
                 onValueChange={(role) => void run("role", async () => void (await authApi.updateUser(person.id, { role })))}
               />
             </FormField>
+
+            <section className="grid gap-2">
+              <h3 className="text-[12px] font-medium tracking-wide text-muted-foreground uppercase">{t("Freigaben")}</h3>
+              <PersonAccessSummary person={person} />
+            </section>
 
             <section className="grid gap-2">
               <h3 className="text-[12px] font-medium tracking-wide text-muted-foreground uppercase">{t("Zugang")}</h3>
@@ -318,7 +329,9 @@ export function PeopleView(props: {
   const [people, setPeople] = useState<AuthUser[]>([]);
   const [invitations, setInvitations] = useState<UserInvitation[]>([]);
   const [settings, setSettings] = useState<AuthSettings | null>(null);
+  const [groups, setGroups] = useState<UserGroup[]>([]);
   const { onError } = props;
+  const reloadGroups = () => rightsApi.groups().then(setGroups).catch(onError);
 
   const reload = () =>
     authApi
@@ -330,11 +343,14 @@ export function PeopleView(props: {
       .catch(onError);
   useEffect(() => {
     void reload();
+    void reloadGroups();
     authApi.authSettings().then(setSettings).catch(onError);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const selectedPerson = people.find((person) => person.id === props.selection) ?? null;
+  const selectedGroupId = props.selection?.startsWith("group/") ? props.selection.slice("group/".length) : null;
+  const selectedGroup = groups.find((group) => group.id === selectedGroupId) ?? null;
   const revokeInvitation = async (invitation: UserInvitation) => {
     if (!(await confirmAction({ title: t("Einladung zurückziehen?"), description: invitation.note || undefined, confirmLabel: t("Zurückziehen") }))) return;
     await authApi.deleteInvitation(invitation.id).then(reload).catch(onError);
@@ -349,6 +365,23 @@ export function PeopleView(props: {
       <DetailPane detailKey="settings" title={t("Anmeldung")}>
         <PeopleSettings settings={settings} onChange={setSettings} onError={onError} />
       </DetailPane>
+    ) : props.selection === "audit" ? (
+      <AuditLogView onError={onError} />
+    ) : selectedGroupId === "new" || selectedGroup ? (
+      <GroupDetail
+        key={selectedGroup?.id ?? "new"}
+        group={selectedGroup}
+        people={people}
+        onSaved={(savedGroup) => {
+          void reloadGroups();
+          props.onSelect(`group/${savedGroup.id}`);
+        }}
+        onRemoved={() => {
+          void reloadGroups();
+          props.onSelect(null);
+        }}
+        onError={onError}
+      />
     ) : selectedPerson ? (
       <PersonDetail key={selectedPerson.id} person={selectedPerson} actingUser={actingUser} onChanged={() => void reload()} onRemoved={() => (props.onSelect(null), void reload())} onError={onError} />
     ) : (
@@ -399,9 +432,26 @@ export function PeopleView(props: {
               ))}
             </div>
           )}
+          <div className="mt-4 grid gap-0.5">
+            <div className="flex items-center justify-between px-2 pb-1">
+              <span className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{t("Gruppen")}</span>
+              <Button size="icon" variant="ghost" className="size-6 text-muted-foreground" aria-label={t("Neue Gruppe")} title={t("Neue Gruppe")} onClick={() => props.onSelect("group/new")}>
+                <Plus className="size-3.5" />
+              </Button>
+            </div>
+            {groups.map((group) => (
+              <ListRow key={group.id} selected={selectedGroupId === group.id} onSelect={() => props.onSelect(`group/${group.id}`)} leading={<Users className="size-4 text-muted-foreground" />}>
+                <div className="truncate text-[13px]">{group.name}</div>
+                <div className="truncate text-[11.5px] text-muted-foreground">{t("{0} Personen", group.memberIds.length)}</div>
+              </ListRow>
+            ))}
+          </div>
           <div className="mt-4 grid gap-0.5 border-t pt-2">
             <ListRow selected={props.selection === "settings"} onSelect={() => props.onSelect("settings")} leading={<Settings2 className="size-4 text-muted-foreground" />}>
               <div className="text-[13px]">{t("Anmeldung")}</div>
+            </ListRow>
+            <ListRow selected={props.selection === "audit"} onSelect={() => props.onSelect("audit")} leading={<ScrollText className="size-4 text-muted-foreground" />}>
+              <div className="text-[13px]">{t("Protokoll")}</div>
             </ListRow>
           </div>
           {people.length === 0 && (

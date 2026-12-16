@@ -17,6 +17,8 @@ import { ProjectIconDialog } from "@/components/project-icon-dialog";
 import { DetailPane, EmptyState, ListRow, MasterDetail, ScreenLayout } from "./screen-layout";
 import { confirmAction } from "@/components/confirm-dialog";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 import { toast } from "@/lib/toast";
 
@@ -276,9 +278,12 @@ function EnvironmentEditor(props: {
             <Button size="sm" variant="secondary" className="h-7 gap-1.5 px-2 text-[12px]" disabled={checking || !existing.accounts.some((account) => props.providers.find((provider) => provider.id === account.provider)?.checkable)} onClick={() => void checkAccounts()}>
               {checking ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />} {t("Konten prüfen")}
             </Button>
-            <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-destructive" onClick={remove} aria-label={t("Löschen")}>
-              <Trash2 className="size-3.5" />
-            </Button>
+            <ShareButton resourceType="environment" resourceId={existing.id} name={existing.name} access={existing.access} />
+            {mayManage(existing) && (
+              <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-destructive" onClick={remove} aria-label={t("Löschen")}>
+                <Trash2 className="size-3.5" />
+              </Button>
+            )}
           </>
         )
       }

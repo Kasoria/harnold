@@ -1,5 +1,10 @@
+/** Rights of the signed-in person on a resource (absent = full access: local Core or access token). */
+export type AccessLevel = "view" | "use" | "manage";
+export type ResourceType = "project" | "environment" | "agent" | "design_system" | "channel" | "mail_inbox" | "task";
+export type SessionSharing = "private" | "read" | "write";
+export type SessionAccess = "read" | "write" | "manage";
 /** kind "quick" = built-in home of chats without a project. */
-export type Project = { id: string; name: string; path: string; icon: string | null; kind: "project" | "quick"; createdAt: number };
+export type Project = { id: string; name: string; path: string; icon: string | null; kind: "project" | "quick"; createdAt: number; access?: AccessLevel };
 export type Session = {
   id: string;
   projectId: string;
@@ -26,6 +31,11 @@ export type Session = {
   model?: string | null;
   /** Own Git worktree of this chat; null = works in the folders directly. */
   worktree?: SessionWorktree | null;
+  /** Person who started it (null = the instance owner). */
+  createdBy?: string | null;
+  /** Who else sees it: only the creator, the project team reading, or writing too. */
+  sharing?: SessionSharing;
+  access?: SessionAccess;
 };
 export type SessionWorktree = { repositoryPath: string; path: string; branch: string; baseBranch: string | null };
 export type WorktreeStatus = SessionWorktree & { exists: boolean; uncommittedChanges: boolean; commitsAhead: number; repositoryBranch: string | null };
@@ -191,7 +201,7 @@ export type TaskInput = {
   notifyChatId: string | null;
 };
 
-export type Task = TaskInput & { id: string; createdAt: number; nextRunAt: number | null; lastRun: TaskRun | null };
+export type Task = TaskInput & { id: string; createdAt: number; nextRunAt: number | null; lastRun: TaskRun | null; access?: AccessLevel };
 
 export type ChannelType = "telegram" | "discord" | "slack" | "email";
 
@@ -216,6 +226,7 @@ export type ChannelInput = {
 export type Channel = Omit<ChannelInput, "secrets"> & {
   id: string;
   createdAt: number;
+  access?: AccessLevel;
   secretsSet: Record<string, boolean>;
   status: { state: "connected" | "connecting" | "error" | "stopped"; error?: string };
 };
@@ -257,6 +268,7 @@ export type MailboxStatus = { state: "connected" | "connecting" | "error" | "sto
 export type MailInbox = Omit<MailInboxInput, "secrets"> & {
   id: string;
   createdAt: number;
+  access?: AccessLevel;
   secretsSet: Record<string, boolean>;
   agentName: string | null;
   status: MailboxStatus;
@@ -358,6 +370,8 @@ export type McpServerTestResult = { ok: boolean; testedAt: number; tools: { name
 export type McpServer = Omit<McpServerInput, "env" | "headers"> & {
   id: string;
   createdAt: number;
+  /** "view" = used here, changed by admins / whoever manages its environment or project. */
+  access?: "view" | "manage";
   envKeys: string[];
   headerKeys: string[];
   /** Values that are only an environment reference (`${KEY}`, `Bearer ${KEY}`) – not secret. */
@@ -388,6 +402,7 @@ export type DesignSystemLinkTarget = { targetType: "project" | "session"; target
 export type DesignSystemSummary = {
   id: string;
   name: string;
+  access?: AccessLevel;
   createdAt: number;
   updatedAt: number;
   tokenCount: number;
@@ -486,6 +501,7 @@ export type EnvironmentVariable = { key: string; value: string; secret: boolean 
 export type Environment = {
   id: string;
   name: string;
+  access?: AccessLevel;
   /** Emoji or "lucide:<name>"; null = letter. */
   icon: string | null;
   gitName: string;
@@ -552,7 +568,7 @@ export type TeamAgentInput = {
   backendId: AgentBackendId | null;
   icon: string | null;
 };
-export type TeamAgent = TeamAgentInput & { id: string; createdAt: number };
+export type TeamAgent = TeamAgentInput & { id: string; createdAt: number; access?: AccessLevel };
 
 /** What a move or export contains. */
 export type TransferSelection = {
@@ -611,6 +627,24 @@ export type LoginResult =
 export type AccountSession = { id: string; kind: AuthClient; userAgent: string; ip: string; createdAt: number; lastSeenAt: number; expiresAt: number; current: boolean };
 export type AccountPasskey = { id: string; name: string; createdAt: number; lastUsedAt: number | null };
 export type AccountView = { user: AuthUser; passkeys: AccountPasskey[]; sessions: AccountSession[]; requireSecondFactor: boolean };
-export type UserInvitation = { id: string; kind: "invite" | "reset"; role: "admin" | "member"; note: string; createdBy: string; createdAt: number; expiresAt: number; usedAt: number | null };
+export type InvitationShare = { resourceType: ResourceType; resourceId: string; level: AccessLevel };
+export type UserInvitation = {
+  id: string;
+  kind: "invite" | "reset";
+  role: "admin" | "member";
+  note: string;
+  createdBy: string;
+  createdAt: number;
+  expiresAt: number;
+  usedAt: number | null;
+  grants?: { shares: InvitationShare[]; groupIds: string[] };
+};
+export type ShareSubjectType = "user" | "group";
+export type ResourceShare = { subjectType: ShareSubjectType; subjectId: string; level: AccessLevel; name?: string };
+export type ResourceShares = { owner: { id: string; name: string } | null; shares: ResourceShare[] };
+export type DirectoryUser = { id: string; name: string; email: string; role: UserRole };
+export type Directory = { users: DirectoryUser[]; groups: { id: string; name: string; memberCount: number }[] };
+export type UserGroup = { id: string; name: string; memberIds: string[]; createdAt: number };
+export type AuditEntry = { id: string; at: number; actorId: string | null; actorName: string; action: string; target: string; details: string; ip: string };
 export type OpenInvitation = { kind: "invite" | "reset"; role: "admin" | "member"; note: string; expiresAt: number; email: string | null; name: string | null };
 export type AuthSettings = { requireSecondFactor: boolean; invitationValidityHours: number };

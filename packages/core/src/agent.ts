@@ -19,6 +19,8 @@ import { secretInput } from "./secret-input.ts";
 import { t } from "./i18n.ts";
 import { devServerInstructions } from "./dev-servers.ts";
 import { publishFileActivity } from "./file-activity.ts";
+import { agentActors } from "./auth/access.ts";
+import { requireEnvironmentUse } from "./auth/policy.ts";
 
 /** A folder inside the chat's repository is used from its worktree instead (same relative place). */
 const throughWorktree = (folderPath: string, session: Session): string => {
@@ -66,6 +68,8 @@ export type TurnRequest = {
   /** Role of the turn when neither the unit nor the team member names a program: conversation or background run. */
   role?: AgentRole;
   attachments?: Attachment[];
+  /** Person the agent acts for (sender of the message); undefined = the conversation's creator (tasks, channels, mailboxes). */
+  actingUserId?: string | null;
 };
 export type TurnOutcome = { success: boolean; finalText: string; errorText?: string };
 /** A message sent while a turn runs; it starts once the current turn is done. */
@@ -389,14 +393,27 @@ export const agentRuntime = {
     return runningTurns.has(sessionId);
   },
 
-  async runTurn({ sessionId, text, permissionMode, model, effort, backendId, role = defaultAgentRole, attachments = [] }: TurnRequest): Promise<TurnOutcome> {
+  async runTurn({ sessionId, text, permissionMode, model, effort, backendId, role = defaultAgentRole, attachments = [], actingUserId }: TurnRequest): Promise<TurnOutcome> {
     const session = sessionStore.get(sessionId);
     if (!session) throw new Error(t("Session nicht gefunden"));
     const project = projectStore.get(session.projectId);
     if (!project) throw new Error(t("Projekt nicht gefunden"));
     if (runningTurns.has(sessionId)) throw new Error(t("In dieser Session läuft bereits ein Durchlauf"));
-    // Fail early (before the message is stored) when the agent program is missing or not signed in.
-    const { backend, context } = await turnContextFor(sessionId, permissionMode, model, backendId, role);
+    // The agent acts for a person and may do what they may: work in the project with its environment's accounts.
+    const actorToken = agentActors.begin(sessionId, actingUserId);
+    let turnContext: Awaited<ReturnType<typeof turnContextFor>>;
+    try {
+      const actorAccess = agentActors.accessFor(sessionId);
+      actorAccess.require("project", project.id, "use");
+      requireEnvironmentUse(actorAccess, project.id);
+      if (session.agentId) actorAccess.require("agent", session.agentId, "use");
+      // Fail early (before the message is stored) when the agent program is missing or not signed in.
+      turnContext = await turnContextFor(sessionId, permissionMode, model, backendId, role);
+    } catch (setupError) {
+      agentActors.end(sessionId, actorToken);
+      throw setupError;
+    }
+    const { backend, context } = turnContext;
 
     // First message: a provisional title from the text; the agent's generated title replaces it after the turn.
     const provisionalTitle = !session.agentSessionId && session.title === "Neue Session" ? (text.trim() || attachments.map((attachment) => attachment.name).join(", ")).slice(0, 60) : null;
@@ -427,6 +444,7 @@ export const agentRuntime = {
       }),
     );
     if (provisionalTitle && backend.generatedTitle) void turnOutcome.then(() => adoptGeneratedTitle(sessionId, provisionalTitle, backend));
+    void turnOutcome.finally(() => agentActors.end(sessionId, actorToken)).catch(() => undefined);
     return turnOutcome;
   },
 

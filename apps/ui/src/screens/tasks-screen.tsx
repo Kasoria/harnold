@@ -16,6 +16,8 @@ import type { InheritedModel } from "@/components/model-select";
 import { AgentModelPicker } from "@/components/agent-model-picker";
 import { confirmAction } from "@/components/confirm-dialog";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { Combobox } from "@/components/ui/combobox";
 import { describeSchedule, ScheduleEditor } from "@/components/schedule-editor";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
@@ -260,7 +262,8 @@ function TaskEditor(props: {
         <Button size="sm" variant="ghost" onClick={props.onCancel}>
           {t("Abbrechen")}
         </Button>
-        {props.task && (
+        {props.task && <ShareButton variant="text" resourceType="task" resourceId={props.task.id} name={props.task.name} access={props.task.access} />}
+        {props.task && mayManage(props.task) && (
           <Button
             size="sm"
             variant="ghost"

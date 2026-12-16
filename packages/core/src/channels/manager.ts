@@ -1,4 +1,5 @@
 import { projectStore, sessionStore } from "../db.ts";
+import { unitOwnerOf } from "../auth/access.ts";
 import { agentRuntime } from "../agent.ts";
 import { eventHub } from "../events.ts";
 import { setTaskRunNotifier } from "../tasks.ts";
@@ -60,7 +61,8 @@ function sessionForConversation(channel: Channel, inboundMessage: InboundMessage
   const existingSessionId = conversationStore.sessionFor(channel.id, inboundMessage.chatId);
   if (existingSessionId && !forceNew && sessionStore.get(existingSessionId)) return existingSessionId;
   const projectId = currentProjectId(channel, inboundMessage.chatId);
-  const session = sessionStore.create(projectId, `${channelTypeLabels[channel.type]} · ${inboundMessage.senderName}`);
+  // Conversations belong to the channel's owner (its creator) and act with their rights.
+  const session = sessionStore.create(projectId, `${channelTypeLabels[channel.type]} · ${inboundMessage.senderName}`, undefined, null, unitOwnerOf("channel", channel.id));
   conversationStore.link(channel.id, inboundMessage.chatId, session.id);
   eventHub.publish({ type: "sessions_changed", projectId });
   return session.id;

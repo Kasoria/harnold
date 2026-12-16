@@ -3,6 +3,7 @@ import { createMailTransport, type MailContent } from "./transport.ts";
 import { mailToolContext } from "./tools.ts";
 import { agentRuntime } from "../agent.ts";
 import { database, projectStore, sessionStore } from "../db.ts";
+import { unitOwnerOf } from "../auth/access.ts";
 import { quickChatProject } from "../quick-chats.ts";
 import { eventHub } from "../events.ts";
 import { t } from "../i18n.ts";
@@ -72,7 +73,8 @@ function buildPrompt(inbox: MailInbox, mail: MailContent): string {
 async function processMail(inbox: MailInbox, mail: MailContent): Promise<void> {
   const projectId = projectFor(inbox);
   if (!projectStore.get(projectId)) return;
-  const session = sessionStore.create(projectId, `Mail: ${mail.subject.slice(0, 60) || "Ohne Betreff"}`, undefined, inbox.agentId);
+  // Conversations belong to the mailbox's owner (its creator) and act with their rights.
+  const session = sessionStore.create(projectId, `Mail: ${mail.subject.slice(0, 60) || "Ohne Betreff"}`, undefined, inbox.agentId, unitOwnerOf("mail_inbox", inbox.id));
   database.prepare("UPDATE sessions SET mail_inbox_id = ? WHERE id = ?").run(inbox.id, session.id);
   eventHub.publish({ type: "sessions_changed", projectId });
   mailMessageStore.upsert({

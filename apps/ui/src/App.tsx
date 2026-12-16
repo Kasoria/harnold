@@ -41,9 +41,12 @@ import { formatFileSize } from "@/components/chat/attachment-views";
 import { summarizeToolInput } from "@/components/chat/tool-group";
 import { ProjectIconDialog } from "@/components/project-icon-dialog";
 import { TextPromptDialogHost, askForText } from "@/components/text-prompt-dialog";
+import { ShareDialogHost, openShareDialog } from "@/components/share-dialog";
+import { mayManage, usePermissions } from "@/components/auth/auth-gate";
+import { rightsApi } from "@/api";
 import { FolderPickerDialogHost } from "@/components/folder-picker-dialog";
 import type { MenuAction } from "@/components/action-menu";
-import { Copy, FolderOpen, FolderInput, FolderPlus, Layers, MessageSquarePlus, Keyboard, Moon, PanelRight, Pencil, Settings, Smile, Sun, Trash2, Users, Zap } from "lucide-react";
+import { Copy, Eye, FolderOpen, FolderInput, FolderPlus, Layers, Lock, MessageSquarePlus, Keyboard, Moon, PanelRight, Pencil, Settings, Share2, Smile, Sun, Trash2, UserPlus, Users, Zap } from "lucide-react";
 import { TeamScreen } from "@/screens/team-screen";
 import { conversationMembers, conversationRootId, latestVersionId } from "@/lib/session-versions";
 import { systemSpeechAvailable } from "@/lib/system-speech";
@@ -62,6 +65,7 @@ const recentActivityWindowMs = 30 * 60_000;
 const activeEnvironmentStorageKey = "harnold.activeEnvironment";
 
 export function App() {
+  const permissions = usePermissions();
   const { themePreference, setThemePreference, resolvedTheme } = useTheme();
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -638,12 +642,19 @@ export function App() {
       hidden: teamForProject(project.id).length === 0,
       children: teamForProject(project.id).map((agent) => ({ label: agent.name, onSelect: () => void createSession(project.id, agent.id) })),
     },
-    { label: t("Umbenennen"), icon: Pencil, onSelect: () => void renameProject(project), separated: true },
-    { label: t("Icon ändern"), icon: Smile, onSelect: () => setIconDialogProject(project) },
+    {
+      label: t("Freigeben …"),
+      icon: UserPlus,
+      hidden: !permissions.multiUser || project.kind === "quick" || !mayManage(project),
+      separated: true,
+      onSelect: () => openShareDialog({ resourceType: "project", resourceId: project.id, name: project.name }),
+    },
+    { label: t("Umbenennen"), icon: Pencil, hidden: !mayManage(project), onSelect: () => void renameProject(project), separated: true },
+    { label: t("Icon ändern"), icon: Smile, hidden: !mayManage(project), onSelect: () => setIconDialogProject(project) },
     {
       label: t("Umgebung"),
       icon: Layers,
-      hidden: environments.length === 0,
+      hidden: environments.length === 0 || !mayManage(project),
       children: [null, ...environments].map((environment) => ({
         label: environment?.name ?? "Keine",
         checked: environment ? environment.projectIds.includes(project.id) : !environments.some((candidate) => candidate.projectIds.includes(project.id)),
@@ -652,13 +663,39 @@ export function App() {
     },
     { label: t("Im Finder zeigen"), icon: FolderOpen, hidden: !isDesktopApp, onSelect: () => api.revealProject(project.id).catch(reportError), separated: true },
     { label: t("Pfad kopieren"), icon: Copy, onSelect: () => void navigator.clipboard.writeText(project.path).catch(reportError), separated: !isDesktopApp },
-    { label: t("Aus Harnold entfernen"), icon: Trash2, destructive: true, onSelect: () => void removeProject(project), separated: true },
+    { label: t("Aus Harnold entfernen"), icon: Trash2, destructive: true, hidden: !mayManage(project), onSelect: () => void removeProject(project), separated: true },
   ];
+
+  /** Who else sees a conversation (server with accounts; only whoever may manage it changes that). */
+  const setSessionSharing = (session: Session, sharing: NonNullable<Session["sharing"]>) =>
+    rightsApi
+      .setSessionSharing(session.id, sharing)
+      .then(() => {
+        setSessionsByProjectId((previous) => ({
+          ...previous,
+          [session.projectId]: (previous[session.projectId] ?? []).map((candidate, _index, projectSessions) =>
+            conversationRootId(candidate.id, projectSessions) === conversationRootId(session.id, projectSessions) ? { ...candidate, sharing } : candidate,
+          ),
+        }));
+        toast.success(sharing === "private" ? t("Session ist privat") : sharing === "read" ? t("Das Projekt-Team kann die Session lesen") : t("Das Projekt-Team kann in der Session mitschreiben"));
+      })
+      .catch(reportError);
 
   const sessionActions = (session: Session): MenuAction[] => [
     {
+      label: t("Teilen"),
+      icon: Share2,
+      hidden: !permissions.multiUser || !mayManage(session) || projects.find((project) => project.id === session.projectId)?.kind === "quick",
+      children: [
+        { label: t("Privat"), icon: Lock, checked: (session.sharing ?? "private") === "private", onSelect: () => void setSessionSharing(session, "private") },
+        { label: t("Projekt-Team liest mit"), icon: Eye, checked: session.sharing === "read", onSelect: () => void setSessionSharing(session, "read") },
+        { label: t("Projekt-Team schreibt mit"), icon: Users, checked: session.sharing === "write", onSelect: () => void setSessionSharing(session, "write") },
+      ],
+    },
+    {
       label: t("Umbenennen"),
       icon: Pencil,
+      hidden: !mayManage(session),
       onSelect: async () => {
         const title = await askForText({ title: t("Session umbenennen"), initialValue: session.title });
         if (title && title !== session.title) {
@@ -678,8 +715,9 @@ export function App() {
     {
       label: t("Verschieben nach"),
       icon: FolderInput,
+      hidden: !mayManage(session),
       children: projects
-        .filter((project) => project.id !== session.projectId)
+        .filter((project) => project.id !== session.projectId && (!project.access || project.access !== "view"))
         .map((project) => ({
           label: project.name,
           onSelect: () =>
@@ -689,7 +727,7 @@ export function App() {
               .catch(reportError),
         })),
     },
-    { label: t("Löschen"), icon: Trash2, destructive: true, separated: true, onSelect: () => void deleteSession(session) },
+    { label: t("Löschen"), icon: Trash2, destructive: true, separated: true, hidden: !mayManage(session), onSelect: () => void deleteSession(session) },
   ];
 
   const deleteSession = async (session: Session) => {
@@ -1303,6 +1341,7 @@ export function App() {
       />
       <ConfirmDialogHost />
       <TextPromptDialogHost />
+      <ShareDialogHost />
       <FolderPickerDialogHost />
       <ProjectIconDialog
         target={iconDialogProject}

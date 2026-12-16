@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { claimForActor } from "./auth/tool-guard.ts";
+import { shareStore } from "./auth/access.ts";
 import { normalizeBackendId } from "./agent-backend-settings.ts";
 import { agentRoleSettings } from "./agent-roles.ts";
 import { config } from "./config.ts";
@@ -83,7 +85,7 @@ const loadMailManager = async () => (await import("./mail/manager.ts")).mailMana
 
 type Safely = <Input>(handler: (input: Input) => Promise<ReturnType<typeof textResult>> | ReturnType<typeof textResult>) => (input: Input) => Promise<ReturnType<typeof textResult>>;
 
-export function createSetupTools(project: Project, safely: Safely) {
+export function createSetupTools(project: Project, sessionId: string, safely: Safely) {
   const requireProject = (projectId: string | undefined) => {
     const foundProject = projectStore.get(projectId ?? project.id);
     if (!foundProject) throw new Error(t("Projekt {0} nicht gefunden", projectId));
@@ -98,6 +100,7 @@ export function createSetupTools(project: Project, safely: Safely) {
       { name: z.string().min(1), path: z.string().optional().describe("Absoluter Ordner, leer = Standardordner"), environmentId: z.string().optional() },
       safely(({ name, path: projectPath, environmentId }) => {
         const createdProject = createProjectRecord(name, projectPath, environmentId);
+        claimForActor(sessionId, "project", createdProject.id);
         return textResult(`Projekt „${createdProject.name}“ angelegt (id ${createdProject.id}, ${createdProject.path}).`);
       }),
     ),
@@ -370,6 +373,7 @@ export function createSetupTools(project: Project, safely: Safely) {
           },
           channelId,
         );
+        if (!channelId) claimForActor(sessionId, "channel", savedChannel.id);
         const channelManager = await loadChannelManager();
         await channelManager.start(savedChannel.id);
         return textResult(`Channel „${savedChannel.name}“ gespeichert (id ${savedChannel.id}), Status: ${JSON.stringify(channelManager.statusOf(savedChannel.id))}.`);
@@ -382,6 +386,7 @@ export function createSetupTools(project: Project, safely: Safely) {
       safely(async ({ channelId }) => {
         await (await loadChannelManager()).stop(channelId);
         channelStore.remove(channelId);
+        shareStore.removeResource("channel", channelId);
         eventHub.publish({ type: "channels_changed" });
         return textResult("Channel entfernt.");
       }),
@@ -446,6 +451,7 @@ export function createSetupTools(project: Project, safely: Safely) {
           }),
           inboxId,
         );
+        if (!inboxId) claimForActor(sessionId, "mail_inbox", savedInbox.id);
         await (await loadMailManager()).start(savedInbox.id);
         return textResult(
           `Postfach „${savedInbox.name}“ ${existing ? "gespeichert" : "eingerichtet"} (id ${savedInbox.id}), Autonomie: ${mailAutonomyLabels[savedInbox.autonomy]}.` +
@@ -460,6 +466,7 @@ export function createSetupTools(project: Project, safely: Safely) {
       safely(async ({ inboxId }) => {
         await (await loadMailManager()).stop(inboxId);
         mailInboxStore.remove(inboxId);
+        shareStore.removeResource("mail_inbox", inboxId);
         return textResult("Postfach entfernt.");
       }),
     ),

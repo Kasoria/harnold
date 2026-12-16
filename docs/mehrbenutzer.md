@@ -45,12 +45,17 @@ Sessions: privat beim Ersteller, teilbar mit dem Projekt-Team (lesen oder mitsch
 
 ## Agent folgt Nutzerrechten
 
-1. **Harnold-Tools** (project_list, session_read, environment_*, mcp_server_*, team_*, …): gefiltert und geprüft mit den Rechten des Nutzers. Phase 2.
-2. **Umgebungs-Keys/MCP**: nur Umgebungen, die der Nutzer nutzen darf. Phase 2.
+1. **Harnold-Tools** (project_list, session_read, environment_*, mcp_server_*, team_*, …): ✅ gefiltert und geprüft mit den Rechten des Nutzers (`auth/tool-guard.ts`; unbekannte Tools nur für Admins).
+2. **Umgebungs-Keys/MCP**: ✅ nur Umgebungen, die der Nutzer nutzen darf (Agent-Turns, Terminals, Git, Tasks, Channels, Mail).
 3. **Shell & Dateien**: ohne Sandbox kann ein Agent technisch den ganzen Server lesen. Ziel: Sandbox pro Durchlauf mit Zugriff nur auf Projektordner + freigegebene Kontext-Ordner (Optionen prüfen: Claude-Code-Sandbox, bubblewrap, Container). Phase 3. Bis dahin: vertrautes Team.
 
 ## Phasen
 
 1. ✅ **Login & Nutzer**: Nutzer-Tabelle, Sitzungen, Passwort, TOTP, Passkeys, Einladungslinks, Migration vom Token, Desktop-Login. Rollen Owner/Admin/Mitglied.
-2. **Rechte**: Freigaben + Gruppen, Prüfung in allen API-Routen (≈180) und WebSocket-Events, Sessions privat/teilbar, Agent-Zuweisung, Harnold-Tools nach Nutzerrechten, Audit-Log.
+2. ✅ **Rechte**: Freigaben + Gruppen, Prüfung in allen API-Routen (≈180) und WebSocket-Events, Sessions privat/teilbar, Agent-Zuweisung, Harnold-Tools nach Nutzerrechten, Audit-Log.
+   - Stufen Ansehen / Nutzen / Verwalten je Projekt, Umgebung, Agent, Design System, Channel, Postfach, Task; Ersteller verwaltet. Owner/Admins verwalten alles, private Sessions anderer bleiben privat.
+   - Routen: Default-deny-Tabelle in `auth/policy.ts` (Route ohne Regel = nur Admin), Body-Prüfungen in `index.ts`; Listen tragen `access`, Umgebungswerte nur mit Verwalten.
+   - Sessions: standardmäßig privat, teilbar „Projekt-Team liest/schreibt mit“; Task-/Postfach-Sessions folgen der Einheit.
+   - Agent handelt für den Absender (`agentActors`), Tasks/Channels/Mail für den Ersteller der Einheit; vom Agent angelegte Ressourcen gehören dem Nutzer.
+   - WebSocket-Events gefiltert (`auth/event-filter.ts`), Audit-Log ein Jahr (Team → Protokoll), Einladungen mit Freigaben und Gruppen vorbelegt.
 3. **Sandbox**: Shell/Dateien der Agents auf freigegebene Ordner begrenzen.

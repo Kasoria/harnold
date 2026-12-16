@@ -157,6 +157,11 @@ function ConversationList({ projectId, className, ...props }: AppSidebarProps & 
             >
               <StatusDot status={conversationStatus(conversationMembers(session.id, projectSessions), props.sessionStatusFor)} className="mx-1" />
               <span className="truncate">{session.title}</span>
+              {session.sharing && session.sharing !== "private" && (
+                <span className="shrink-0 text-muted-foreground" title={session.sharing === "write" ? t("Projekt-Team schreibt mit") : t("Projekt-Team liest mit")}>
+                  <Users className="size-3" />
+                </span>
+              )}
               <span className="ml-auto flex">
                 <ActionMenuButton label={t("Aktionen")} actions={props.sessionActions(session)} />
               </span>

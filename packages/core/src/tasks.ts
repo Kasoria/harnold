@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Cron } from "croner";
 import type { PermissionMode } from "./backends/types.ts";
 import { chatItemStore, database, projectStore, sessionStore } from "./db.ts";
+import { unitOwnerOf } from "./auth/access.ts";
 import { agentRuntime } from "./agent.ts";
 import { eventHub } from "./events.ts";
 import { teamStore } from "./agents.ts";
@@ -197,6 +198,10 @@ export const taskStore = {
     database.prepare("DELETE FROM tasks WHERE id = ?").run(taskId);
   },
   /** Removes one result; its session goes with it unless the task or another run still uses it. */
+  taskIdOfRun(runId: string): string | null {
+    const row = database.prepare("SELECT task_id FROM task_runs WHERE id = ?").get(runId) as Record<string, unknown> | undefined;
+    return row ? String(row.task_id) : null;
+  },
   removeRun(runId: string): boolean {
     const row = database.prepare("SELECT * FROM task_runs WHERE id = ?").get(runId) as Row | undefined;
     if (!row) return false;
@@ -237,7 +242,8 @@ export function setTaskRunNotifier(notifier: RunNotifier): void {
 const scheduledJobs = new Map<string, Cron>();
 
 function createTaskSession(task: Task, title: string, agentId: string | null) {
-  const session = sessionStore.create(task.projectId, title, undefined, agentId);
+  // Runs belong to the task's owner (its creator) and act with their rights.
+  const session = sessionStore.create(task.projectId, title, undefined, agentId, unitOwnerOf("task", task.id));
   database.prepare("UPDATE sessions SET task_id = ? WHERE id = ?").run(task.id, session.id);
   // The run works in the folders of the task (the project's folder context is added on every turn).
   if (task.directories.length && !session.directories.length) sessionStore.update(session.id, { directories: task.directories });

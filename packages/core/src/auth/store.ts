@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { database } from "../db.ts";
+import { addColumnIfMissing, database } from "../db.ts";
 import { decryptSecret, encryptSecret } from "../secrets.ts";
 import { settingsStore } from "../settings.ts";
 import { t } from "../i18n.ts";
@@ -60,7 +60,11 @@ database.exec(`
   );
 `);
 
+// Rights a new member gets when accepting the invitation (shares and groups).
+addColumnIfMissing("user_invitations", "grants", "TEXT NOT NULL DEFAULT '{}'");
+
 export type UserRole = "owner" | "admin" | "member";
+export type InvitationGrants = { shares: { resourceType: string; resourceId: string; level: string }[]; groupIds: string[] };
 export type User = {
   id: string;
   email: string;
@@ -89,6 +93,7 @@ export type Invitation = {
   createdAt: number;
   expiresAt: number;
   usedAt: number | null;
+  grants: InvitationGrants;
 };
 export type AuthSettings = {
   /** Every user needs an authenticator app or a passkey; without one, a session may only set it up. */
@@ -165,6 +170,7 @@ const mapInvitation = (row: Row): Invitation => ({
   createdAt: Number(row.created_at),
   expiresAt: Number(row.expires_at),
   usedAt: row.used_at === null || row.used_at === undefined ? null : Number(row.used_at),
+  grants: { shares: [], groupIds: [], ...(JSON.parse(String(row.grants || "{}")) as Partial<InvitationGrants>) },
 });
 
 const mapPasskey = (row: Row): StoredPasskey => ({
@@ -410,7 +416,7 @@ export const authSessionStore = {
 
 export const invitationStore = {
   /** Returns the secret token for the link; only its hash is stored. */
-  create(input: { kind: InvitationKind; role?: Invitation["role"]; userId?: string; note?: string; validityHours: number; createdBy: string }): { token: string; invitation: Invitation } {
+  create(input: { kind: InvitationKind; role?: Invitation["role"]; userId?: string; note?: string; validityHours: number; createdBy: string; grants?: InvitationGrants }): { token: string; invitation: Invitation } {
     const token = createToken();
     const invitationId = randomUUID();
     const now = Date.now();
@@ -421,8 +427,8 @@ export const invitationStore = {
       database.prepare("DELETE FROM user_invitations WHERE kind = 'reset' AND user_id = ? AND used_at IS NULL").run(input.userId!);
     }
     database
-      .prepare("INSERT INTO user_invitations (id, token_hash, kind, role, user_id, note, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(invitationId, hashToken(token), input.kind, input.role ?? "member", input.userId ?? null, (input.note ?? "").trim().slice(0, 120), input.createdBy, now, now + validityHours * 3600_000);
+      .prepare("INSERT INTO user_invitations (id, token_hash, kind, role, user_id, note, created_by, created_at, expires_at, grants) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(invitationId, hashToken(token), input.kind, input.role ?? "member", input.userId ?? null, (input.note ?? "").trim().slice(0, 120), input.createdBy, now, now + validityHours * 3600_000, JSON.stringify(input.grants ?? { shares: [], groupIds: [] }));
     return { token, invitation: mapInvitation(database.prepare("SELECT * FROM user_invitations WHERE id = ?").get(invitationId) as Row) };
   },
   list(): Invitation[] {

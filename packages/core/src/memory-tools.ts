@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { guardTools } from "./auth/tool-guard.ts";
 import { z } from "zod";
 import type { Project } from "./db.ts";
 import { eventHub } from "./events.ts";
@@ -29,13 +30,13 @@ const scopeSchema = z.enum(["workspace", "environment", "project"]);
 const textResult = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
 /** In-process MCP server giving the agent read/write access to Harnold memory. */
-export function createMemoryServer(project: Project) {
+export function createMemoryServer(project: Project, sessionId: string) {
   const noteRef = (scope: MemoryScope, notePath: string) => ({ scope, projectId: scope === "workspace" ? null : project.id, path: notePath });
 
   return createSdkMcpServer({
     name: memoryServerName,
     version: "1.0.0",
-    tools: [
+    tools: guardTools([
       tool(
         "memory_search",
         "Durchsucht das Gedächtnis (Volltext + semantisch). Liefert Pfade, Titel und Ausschnitte.",
@@ -148,6 +149,6 @@ export function createMemoryServer(project: Project) {
         },
         { annotations: { destructiveHint: true } },
       ),
-    ],
+    ], project, sessionId),
   });
 }

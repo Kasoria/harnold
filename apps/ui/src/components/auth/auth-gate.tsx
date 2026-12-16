@@ -18,6 +18,20 @@ export function useAuth(): AuthContextValue | null {
   return useContext(AuthContext);
 }
 
+/**
+ * What the signed-in person may do in the workspace. `multiUser` = server with accounts (sharing UI shown);
+ * `isAdmin` = owner/admin, access token or a local Core without login.
+ */
+export function usePermissions(): { multiUser: boolean; isAdmin: boolean; userId: string | null } {
+  const auth = useAuth();
+  const user = auth?.state.via === "user" ? auth.state.user : null;
+  return { multiUser: Boolean(auth?.state.authRequired), isAdmin: !user || user.role !== "member", userId: user?.id ?? null };
+}
+
+/** Rights on an item from the API; absent = full access (local Core, access token, older Core). */
+export const mayManage = (item: { access?: string } | null | undefined) => !item?.access || item.access === "manage";
+export const mayUse = (item: { access?: string } | null | undefined) => !item?.access || item.access === "manage" || item.access === "use" || item.access === "write";
+
 /** Invitation / password reset link opened in the browser: /invite/<token>, /reset/<token>. */
 const linkMatch = typeof window !== "undefined" ? window.location.pathname.match(/^\/(invite|reset)\/([A-Za-z0-9_-]+)\/?$/) : null;
 

@@ -15,6 +15,8 @@ import { DetailPane, EmptyState, ListRow, MasterDetail, ScreenLayout } from "./s
 import { confirmAction } from "@/components/confirm-dialog";
 import { isActionEnter } from "@/lib/utils";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { Combobox } from "@/components/ui/combobox";
 
 type DesignSystemsScreenProps = {
@@ -229,6 +231,7 @@ function DesignSystemDetailView(props: {
   onError: (unknownError: unknown) => void;
 }) {
   const [designSystem, setDesignSystem] = useState<DesignSystemDetail | null>(null);
+  const designSystemAccess = props.allDesignSystems.find((summary) => summary.id === props.designSystemId)?.access;
   const [mode, setMode] = useState<"base" | "dark">("base");
   const [nameDraft, setNameDraft] = useState("");
   const { saved, flashSaved } = useSavedFlash();
@@ -324,9 +327,12 @@ function DesignSystemDetailView(props: {
           <Button size="icon" variant="ghost" className="size-7 text-muted-foreground" title={designSystem.directory} onClick={() => void navigator.clipboard.writeText(designSystem.directory)} aria-label={t("Ordnerpfad kopieren")}>
             <FolderOpen className="size-3.5" />
           </Button>
-          <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-destructive" onClick={remove} aria-label={t("Löschen")}>
-            <Trash2 className="size-3.5" />
-          </Button>
+          <ShareButton resourceType="design_system" resourceId={designSystem.id} name={designSystem.name} access={designSystemAccess} />
+          {mayManage({ access: designSystemAccess }) && (
+            <Button size="icon" variant="ghost" className="size-7 text-muted-foreground hover:text-destructive" onClick={remove} aria-label={t("Löschen")}>
+              <Trash2 className="size-3.5" />
+            </Button>
+          )}
         </div>
       </div>
 

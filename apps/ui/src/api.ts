@@ -1,6 +1,6 @@
 import { currentLanguage, t } from "@/lib/i18n";
 import type { PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
-import type { AccountView, AuthClient, AuthSettings, AuthState, AuthUser, LoginResult, OpenInvitation, UserInvitation } from "./types.ts";
+import type { AccessLevel, AccountView, AuditEntry, AuthClient, AuthSettings, AuthState, AuthUser, Directory, InvitationShare, LoginResult, OpenInvitation, ResourceShare, ResourceShares, ResourceType, SessionSharing, UserGroup, UserInvitation } from "./types.ts";
 import type { TeamAgent, TeamAgentInput, ExternalMcpServer, ManagedFile, Attachment, PluginInfo, QuickChatSettings, AgentCommand, TodayOverview, Environment, EnvironmentAccountChecks, EnvironmentProvider, EnvironmentInput, ImageRequest, ImageSettings, ImageSettingsView, AgentRuntimeStatus, AgentBackendId, AgentBackendsView, AgentRole, AgentRoleDefaults, AgentRoleSettings, CodexAuthMode, CodexStatus, ProviderInput, ProviderProtocol, ProvidersView, ClaudeAuthMode, ClaudeAuthStatus, DesignSystemDetail, DesignSystemLinkTarget, DesignSystemSummary, TokenTree, McpServer, McpServerInput, McpServerTestResult, Skill, SkillScope, MemoryFile, MemoryNoteRef, MemoryNoteSummary, MemoryScope, MemorySearchHit, MemorySettings, MemorySettingsView, VoiceSecretKey, VoiceSettings, VoiceSettingsView, CanvasDocument, Channel, ChannelInput, MailActivity, MailInbox, MailInboxInput, Task, TaskInput, TaskRun, ContextFolder, ContextFolders, FolderBrowseResult, ChatItem, ContextBreakdown, LimitsView, QueuedMessage, FileNode, BackgroundTask, DevServer, PreviewOpening, GitStatus, GitCommit, GitBranches, TerminalInfo, ProjectRoot, DirectoryEntry, WorktreeStatus, EffortLevel, RewindResult, PermissionAnswer, PermissionMode, Project, ServerEvent, Session, TransferFolders, TransferJob, TransferSelection } from "./types.ts";
 
 /** Core address: same origin by default (dev proxy / server mode), overridable for remote workspaces. */
@@ -93,7 +93,7 @@ export const authApi = {
   createResetLink: (userId: string, validityHours: number) => request<{ token: string; expiresAt: number }>("POST", `/api/users/${userId}/reset-link`, { validityHours }),
   resetSecondFactors: (userId: string) => request<{ ok: true }>("POST", `/api/users/${userId}/reset-second-factors`),
   transferOwnership: (userId: string) => request<AuthUser>("POST", `/api/users/${userId}/transfer-ownership`),
-  createInvitation: (input: { role: "admin" | "member"; note: string; validityHours: number }) => request<{ token: string; invitation: UserInvitation }>("POST", "/api/invitations", input),
+  createInvitation: (input: { role: "admin" | "member"; note: string; validityHours: number; shares?: InvitationShare[]; groupIds?: string[] }) => request<{ token: string; invitation: UserInvitation }>("POST", "/api/invitations", input),
   deleteInvitation: (invitationId: string) => request<{ ok: true }>("DELETE", `/api/invitations/${invitationId}`),
   authSettings: () => request<AuthSettings>("GET", "/api/auth/settings"),
   updateAuthSettings: (changes: Partial<AuthSettings>) => request<AuthSettings>("PUT", "/api/auth/settings", changes),
@@ -101,6 +101,22 @@ export const authApi = {
   openInvitation: (token: string) => request<OpenInvitation>("GET", `/api/invitations/open/${encodeURIComponent(token)}`),
   acceptInvitation: (token: string, input: { name?: string; email?: string; password: string }) =>
     request<LoginResult>("POST", `/api/invitations/open/${encodeURIComponent(token)}`, { ...input, client: authClient }),
+};
+
+/** Shares per resource, groups, audit log (server with user accounts). */
+export const rightsApi = {
+  directory: () => request<Directory>("GET", "/api/directory"),
+  shares: (resourceType: ResourceType, resourceId: string) => request<ResourceShares>("GET", `/api/shares?${new URLSearchParams({ resourceType, resourceId })}`),
+  saveShares: (resourceType: ResourceType, resourceId: string, shares: ResourceShare[]) =>
+    request<{ ok: true }>("PUT", "/api/shares", { resourceType, resourceId, shares: shares.map(({ subjectType, subjectId, level }) => ({ subjectType, subjectId, level })) }),
+  groups: () => request<UserGroup[]>("GET", "/api/groups"),
+  createGroup: (input: { name: string; memberIds: string[] }) => request<UserGroup>("POST", "/api/groups", input),
+  updateGroup: (groupId: string, input: { name: string; memberIds: string[] }) => request<UserGroup>("PUT", `/api/groups/${groupId}`, input),
+  deleteGroup: (groupId: string) => request<{ ok: true }>("DELETE", `/api/groups/${groupId}`),
+  userAccess: (userId: string) =>
+    request<{ groups: { id: string; name: string }[]; entries: { resourceType: ResourceType; resourceId: string; name: string; level: AccessLevel; via: string | null; owner: boolean }[] }>("GET", `/api/users/${userId}/access`),
+  audit: (before?: number) => request<AuditEntry[]>("GET", `/api/audit${before ? `?before=${before}` : ""}`),
+  setSessionSharing: (sessionId: string, sharing: SessionSharing) => request<{ ok: true; sharing: SessionSharing }>("PUT", `/api/sessions/${sessionId}/sharing`, { sharing }),
 };
 
 /** Link the invited person opens (same origin as this UI, or the remote Core). */

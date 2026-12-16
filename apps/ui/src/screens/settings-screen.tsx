@@ -3,6 +3,7 @@ import type { AgentBackendsView, AgentRoleSettings, ClaudeAuthStatus, CodexStatu
 import { api, coreBaseUrl } from "@/api";
 import { Brain, CircleUser, Image as ImageIcon, Keyboard, Loader2, Mic, SlidersHorizontal, Sparkles } from "lucide-react";
 import { AccountSection } from "./settings/account-section";
+import { usePermissions } from "@/components/auth/auth-gate";
 import { useAuth } from "@/components/auth/auth-gate";
 import { LimitsSection } from "@/components/provider-limits";
 import { AgentConnection } from "@/components/agent-connection";
@@ -125,7 +126,10 @@ const defaultVoiceSettings: VoiceSettings = { sttProvider: "none", ttsProvider: 
 export function SettingsScreen(props: SettingsScreenProps) {
   // "Konto" only for a signed-in person (server with accounts).
   const signedInUser = useAuth()?.state.user ?? null;
-  const settingsSections = allSettingsSections.filter((sectionEntry) => sectionEntry.value !== "account" || signedInUser);
+  // Workspace settings (agent, voice, images, memory) are changed by admins; members keep their own ones.
+  const { isAdmin } = usePermissions();
+  const memberSections: SettingsSection[] = ["account", "general", "shortcuts"];
+  const settingsSections = allSettingsSections.filter((sectionEntry) => (sectionEntry.value !== "account" || signedInUser) && (isAdmin || memberSections.includes(sectionEntry.value)));
   const [coreUrl, setCoreUrl] = useState(safeStorage.getItem("harnold.coreUrl") ?? "");
   const [accessToken, setAccessToken] = useState(safeStorage.getItem("harnold.token") ?? "");
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(defaultVoiceSettings);
@@ -298,8 +302,8 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 </SelectContent>
               </Select>
             </div>
-            <QuickChatAutoDeleteSetting onError={props.onError} />
-            <AppVersionSetting />
+            {isAdmin && <QuickChatAutoDeleteSetting onError={props.onError} />}
+            {isAdmin && <AppVersionSetting />}
 
             <div className="grid gap-2">
               <span className="text-sm">{t("Workspace")}</span>
@@ -309,7 +313,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
             <div>
               <Button size="sm" onClick={() => void saveWorkspaceConnection()}>{t("Verbinden")}</Button>
             </div>
-            <WorkspaceTransferSetting canPush={!coreBaseUrl} onError={props.onError} />
+            {isAdmin && <WorkspaceTransferSetting canPush={!coreBaseUrl} onError={props.onError} />}
           </div>
             ) : activeSection.value === "shortcuts" ? (
               <ShortcutsSection />

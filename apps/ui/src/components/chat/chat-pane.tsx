@@ -128,6 +128,8 @@ export function ChatPane(props: ChatPaneProps) {
   /** Follow new content while the view sits at the end; stops as soon as the user scrolls up. */
   const stickToBottomRef = useRef(true);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  // Shared to read only (or a project the person may only look at): no composer.
+  const readOnly = props.session?.access === "read" || (!props.session && props.project?.access === "view");
   const running = props.status === "running" || props.status === "waiting";
   const [readAloud, setReadAloud] = useState(safeStorage.getItem("harnold.readAloud") === "1");
   const speechPlayback = useSpeechPlayback(props.onError);
@@ -660,55 +662,61 @@ export function ChatPane(props: ChatPaneProps) {
               {props.backgroundTasks.length > 0 && <BackgroundTasksBar tasks={props.backgroundTasks} onStop={props.onStopBackgroundTask} />}
             </div>
           )}
-          <Composer
-            placeholder={t("Nachricht an {0} …", props.project.name)}
-            running={running}
-            canSteer={Boolean(sessionBackend?.capabilities.steering)}
-            canChooseEffort={Boolean(sessionBackend?.capabilities.effort)}
-            inheritedModel={props.inheritedModel}
-            draftKey={props.session?.id ?? `project:${props.project.id}`}
-            sessionModel={props.session?.model ?? ""}
-            onModelChange={(nextModel) => props.onSessionModelChange(nextModel)}
-            insertion={props.composerInsertion}
-            droppedFiles={droppedFiles}
-            sttMode={props.sttMode}
-            sttLanguage={props.sttLanguage}
-            ttsReady={props.ttsReady}
-            readAloud={readAloud}
-            onReadAloudChange={(nextReadAloud) => {
-              setReadAloud(nextReadAloud);
-              if (!nextReadAloud) speechPlayback.stopSpeaking();
-            }}
-            projectId={props.project.id}
-            onSessionCommand={runSessionCommand}
-            onSend={props.onSend}
-            teamAgents={props.teamAgents}
-            onInterrupt={props.onInterrupt}
-            onError={props.onError}
-            contextIndicator={(composerModel) =>
-              <ContextIndicator
-                sessionId={props.session?.id ?? null}
-                model={composerModel}
-                contextTokens={contextTokens}
-                contextWindow={lastTurnContext?.contextWindow ?? null}
-                running={running}
-                onCompact={() => props.onSend("/compact", "default", composerModel || undefined)}
-                projectId={props.project?.id ?? ""}
-                hasBreakdown={sessionBackend?.capabilities.contextBreakdown ?? true}
-              />
-            }
-            directories={props.session?.directories}
-            onAddDirectory={props.session ? () => void addDirectory() : undefined}
-            onAddProjectFolder={props.session ? () => void addProjectFolder() : undefined}
-            onRemoveDirectory={(directory) => saveDirectories((props.session?.directories ?? []).filter((existing) => existing !== directory))}
-            footerStart={
-              props.project.kind === "quick" && props.session ? (
-                <ProjectQuickSelect projects={props.projects} onSelect={props.onMoveSession} />
-              ) : props.session ? (
-                <WorktreeControl project={props.project} session={props.session} hasMessages={props.chatItems.length > 0} running={running} />
-              ) : undefined
-            }
-          />
+          {readOnly ? (
+            <p className="mx-4 mb-4 rounded-lg border bg-muted/40 px-3 py-2.5 text-center text-[12.5px] text-muted-foreground">
+              {props.project.access === "view" ? t("Du kannst dieses Projekt nur ansehen.") : t("Diese Session ist mit dir zum Lesen geteilt.")}
+            </p>
+          ) : (
+            <Composer
+              placeholder={t("Nachricht an {0} …", props.project.name)}
+              running={running}
+              canSteer={Boolean(sessionBackend?.capabilities.steering)}
+              canChooseEffort={Boolean(sessionBackend?.capabilities.effort)}
+              inheritedModel={props.inheritedModel}
+              draftKey={props.session?.id ?? `project:${props.project.id}`}
+              sessionModel={props.session?.model ?? ""}
+              onModelChange={(nextModel) => props.onSessionModelChange(nextModel)}
+              insertion={props.composerInsertion}
+              droppedFiles={droppedFiles}
+              sttMode={props.sttMode}
+              sttLanguage={props.sttLanguage}
+              ttsReady={props.ttsReady}
+              readAloud={readAloud}
+              onReadAloudChange={(nextReadAloud) => {
+                setReadAloud(nextReadAloud);
+                if (!nextReadAloud) speechPlayback.stopSpeaking();
+              }}
+              projectId={props.project.id}
+              onSessionCommand={runSessionCommand}
+              onSend={props.onSend}
+              teamAgents={props.teamAgents}
+              onInterrupt={props.onInterrupt}
+              onError={props.onError}
+              contextIndicator={(composerModel) =>
+                <ContextIndicator
+                  sessionId={props.session?.id ?? null}
+                  model={composerModel}
+                  contextTokens={contextTokens}
+                  contextWindow={lastTurnContext?.contextWindow ?? null}
+                  running={running}
+                  onCompact={() => props.onSend("/compact", "default", composerModel || undefined)}
+                  projectId={props.project?.id ?? ""}
+                  hasBreakdown={sessionBackend?.capabilities.contextBreakdown ?? true}
+                />
+              }
+              directories={props.session?.directories}
+              onAddDirectory={props.session ? () => void addDirectory() : undefined}
+              onAddProjectFolder={props.session ? () => void addProjectFolder() : undefined}
+              onRemoveDirectory={(directory) => saveDirectories((props.session?.directories ?? []).filter((existing) => existing !== directory))}
+              footerStart={
+                props.project.kind === "quick" && props.session ? (
+                  <ProjectQuickSelect projects={props.projects} onSelect={props.onMoveSession} />
+                ) : props.session ? (
+                  <WorktreeControl project={props.project} session={props.session} hasMessages={props.chatItems.length > 0} running={running} />
+                ) : undefined
+              }
+            />
+          )}
         </div>
       )}
       <MoveSessionDialog

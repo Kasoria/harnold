@@ -13,6 +13,8 @@ import { StatusDot, type SessionStatus } from "@/components/status-dot";
 import { FormField, permissionModeOptions } from "@/components/form-field";
 import { confirmAction } from "@/components/confirm-dialog";
 import { t } from "@/lib/i18n";
+import { ShareButton } from "@/components/share-dialog";
+import { mayManage } from "@/components/auth/auth-gate";
 import { Combobox } from "@/components/ui/combobox";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 import { AgentModelPicker } from "@/components/agent-model-picker";
@@ -243,7 +245,8 @@ function ChannelEditor(props: {
         <Button size="sm" variant="ghost" onClick={() => props.onDone(null)}>
           {t("Abbrechen")}
         </Button>
-        {props.channel && (
+        {props.channel && <ShareButton variant="text" resourceType="channel" resourceId={props.channel.id} name={props.channel.name} access={props.channel.access} />}
+        {props.channel && mayManage(props.channel) && (
           <Button
             size="sm"
             variant="ghost"

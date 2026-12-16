@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { database, projectStore, sessionStore, type Project } from "./db.ts";
+import { agentActors, ownerStore, shareStore } from "./auth/access.ts";
 import { eventHub } from "./events.ts";
 import { environmentStore } from "./environments.ts";
 import { t } from "./i18n.ts";
@@ -162,7 +163,8 @@ const textResult = (text: string, isError = false): TextResult => ({ content: [{
 export function createTeamTools(project: Project, sessionId: string, permissionMode: string | (() => string)) {
   return [
     tool("team_list", "Listet die Agenten im Team dieses Projekts (Name, Rolle, id).", {}, async () => {
-      const team = teamStore.forProject(project.id);
+      const access = agentActors.accessFor(sessionId);
+      const team = teamStore.forProject(project.id).filter((agent) => access.can("agent", agent.id, "view"));
       return textResult(team.map((agent) => `${agent.name} – id ${agent.id}${agent.role ? ` – ${agent.role}` : ""}`).join("\n") || "Kein Team eingerichtet (Team-Screen).");
     }, { annotations: { readOnlyHint: true } }),
     tool(
@@ -187,6 +189,7 @@ export function createTeamTools(project: Project, sessionId: string, permissionM
             },
             agentId,
           );
+          if (!agentId) ownerStore.set("agent", savedAgent.id, agentActors.userIdFor(sessionId));
           return textResult(`Teammitglied „${savedAgent.name}“ gespeichert (id ${savedAgent.id}).`);
         } catch (saveError) {
           return textResult(saveError instanceof Error ? saveError.message : String(saveError), true);
@@ -202,6 +205,7 @@ export function createTeamTools(project: Project, sessionId: string, permissionM
           const existing = teamStore.get(agentId);
           if (!existing) return textResult("Teammitglied nicht gefunden.", true);
           teamStore.remove(agentId);
+          shareStore.removeResource("agent", agentId);
           return textResult(`Teammitglied „${existing.name}“ entfernt.`);
         } catch (deleteError) {
           return textResult(deleteError instanceof Error ? deleteError.message : String(deleteError), true);
@@ -226,10 +230,14 @@ export function createTeamTools(project: Project, sessionId: string, permissionM
           const { agentRuntime } = await import("./agent.ts");
           // One conversation per pair (asking session → member), so the member keeps the context of earlier messages.
           const pairTitle = `Team · ${target.name} ← ${caller?.name ?? "Harnold"}`;
+          // The member works for the same person as the asking agent, with that person's rights.
+          const actingUserId = agentActors.userIdFor(sessionId);
+          const actorAccess = agentActors.accessFor(sessionId);
+          if (!actorAccess.can("agent", target.id, "use")) return textResult(`${target.name} ist für dich nicht freigegeben.`, true);
           const existingSession = sessionStore
             .listByProject(project.id)
-            .find((session) => session.agentId === target.id && session.title === pairTitle && !agentRuntime.isRunning(session.id));
-          const targetSession = existingSession ?? sessionStore.create(project.id, pairTitle, undefined, target.id);
+            .find((session) => session.agentId === target.id && session.title === pairTitle && session.createdBy === actingUserId && !agentRuntime.isRunning(session.id));
+          const targetSession = existingSession ?? sessionStore.create(project.id, pairTitle, undefined, target.id, actingUserId);
           if (!existingSession) eventHub.publish({ type: "sessions_changed", projectId: project.id });
 
           askDepthBySession.set(targetSession.id, callerDepth + 1);
@@ -238,6 +246,7 @@ export function createTeamTools(project: Project, sessionId: string, permissionM
               sessionId: targetSession.id,
               text: `Nachricht von ${caller?.name ?? "Harnold"} (Team):\n\n${message}`,
               permissionMode: (typeof permissionMode === "function" ? permissionMode() : permissionMode) as Parameters<typeof agentRuntime.runTurn>[0]["permissionMode"],
+              actingUserId,
             });
             return outcome.success ? textResult(`${target.name}: ${outcome.finalText || "(keine Antwort)"}`) : textResult(`${target.name} konnte nicht antworten: ${outcome.errorText ?? "Fehler"}`, true);
           } finally {

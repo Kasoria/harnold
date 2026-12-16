@@ -67,6 +67,11 @@ function publicInfo(session: TerminalSession): TerminalInfo {
   return { id: session.id, projectId: session.projectId, title: session.title, workingDirectory: session.workingDirectory, createdAt: session.createdAt, exited: session.exited };
 }
 
+/** Project a terminal runs in (for the access check); null when unknown. */
+export function terminalProjectId(terminalId: string): string | null {
+  return terminalsById.get(terminalId)?.projectId ?? null;
+}
+
 export function listTerminals(projectId: string): TerminalInfo[] {
   return [...terminalsById.values()].filter((session) => session.projectId === projectId).map(publicInfo);
 }

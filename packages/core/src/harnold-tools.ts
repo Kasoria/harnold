@@ -10,8 +10,8 @@ import { createMemoryServer, memoryServerName, memoryToolNames } from "./memory-
 /** permissionMode may be a getter: a long-running agent process can switch modes between turns. */
 export function createHarnoldToolServers(project: Project, sessionId: string, permissionMode: string | (() => string)) {
   return {
-    [memoryServerName]: createMemoryServer(project),
-    [mediaServerName]: createMediaServer(project),
+    [memoryServerName]: createMemoryServer(project, sessionId),
+    [mediaServerName]: createMediaServer(project, sessionId),
     [workspaceServerName]: createWorkspaceServer(project, sessionId, permissionMode),
   };
 }

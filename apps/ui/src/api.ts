@@ -1,4 +1,6 @@
 import { currentLanguage, t } from "@/lib/i18n";
+import type { PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
+import type { AccountView, AuthClient, AuthSettings, AuthState, AuthUser, LoginResult, OpenInvitation, UserInvitation } from "./types.ts";
 import type { TeamAgent, TeamAgentInput, ExternalMcpServer, ManagedFile, Attachment, PluginInfo, QuickChatSettings, AgentCommand, TodayOverview, Environment, EnvironmentAccountChecks, EnvironmentProvider, EnvironmentInput, ImageRequest, ImageSettings, ImageSettingsView, AgentRuntimeStatus, AgentBackendId, AgentBackendsView, AgentRole, AgentRoleDefaults, AgentRoleSettings, CodexAuthMode, CodexStatus, ProviderInput, ProviderProtocol, ProvidersView, ClaudeAuthMode, ClaudeAuthStatus, DesignSystemDetail, DesignSystemLinkTarget, DesignSystemSummary, TokenTree, McpServer, McpServerInput, McpServerTestResult, Skill, SkillScope, MemoryFile, MemoryNoteRef, MemoryNoteSummary, MemoryScope, MemorySearchHit, MemorySettings, MemorySettingsView, VoiceSecretKey, VoiceSettings, VoiceSettingsView, CanvasDocument, Channel, ChannelInput, MailActivity, MailInbox, MailInboxInput, Task, TaskInput, TaskRun, ContextFolder, ContextFolders, FolderBrowseResult, ChatItem, ContextBreakdown, LimitsView, QueuedMessage, FileNode, BackgroundTask, DevServer, PreviewOpening, GitStatus, GitCommit, GitBranches, TerminalInfo, ProjectRoot, DirectoryEntry, WorktreeStatus, EffortLevel, RewindResult, PermissionAnswer, PermissionMode, Project, ServerEvent, Session, TransferFolders, TransferJob, TransferSelection } from "./types.ts";
 
 /** Core address: same origin by default (dev proxy / server mode), overridable for remote workspaces. */
@@ -30,14 +32,79 @@ async function request<ResponseBody>(method: string, path: string, body?: unknow
     throw new Error(coreBaseUrl ? t("Keine Verbindung zu {0}", coreBaseUrl) : String(networkError instanceof Error ? networkError.message : networkError));
   }
   const responseBody = await response.json();
-  if (!response.ok) throw new Error(responseBody.error ?? response.statusText);
+  if (!response.ok) {
+    // Session ended (logout elsewhere, expired, revoked) or 2FA setup required: the login gate takes over.
+    if ((response.status === 401 || responseBody.secondFactorSetupRequired) && !path.startsWith("/api/auth/")) window.dispatchEvent(new Event(authLostEventName));
+    throw new Error(responseBody.error ?? response.statusText);
+  }
   return responseBody as ResponseBody;
+}
+
+/** Fired when the Core no longer accepts this client's session. */
+export const authLostEventName = "harnold-auth-lost";
+/** Desktop app with a remote Core gets a device token (no cookies across origins); the browser uses an httpOnly cookie. */
+export const authClient: AuthClient = coreBaseUrl ? "device" : "browser";
+/** Signed in on a remote Core from the desktop app: keep the device token for every request. */
+export function storeDeviceToken(deviceToken: string | undefined): void {
+  if (!deviceToken) return;
+  try {
+    localStorage.setItem("harnold.token", deviceToken);
+  } catch {
+    /* storage unavailable */
+  }
+}
+export function clearStoredToken(): void {
+  try {
+    localStorage.removeItem("harnold.token");
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 const memoryNoteQuery = (noteRef: MemoryNoteRef) =>
   new URLSearchParams({ scope: noteRef.scope, projectId: noteRef.projectId ?? "", path: noteRef.path }).toString();
 
 const rootQuery = (root?: string) => (root ? `?${new URLSearchParams({ root })}` : "");
+
+export const authApi = {
+  state: () => request<AuthState>("GET", "/api/auth/state"),
+  setup: (input: { accessToken: string; name: string; email: string; password: string }) => request<LoginResult>("POST", "/api/auth/setup", { ...input, client: authClient }),
+  login: (email: string, password: string) => request<LoginResult>("POST", "/api/auth/login", { email, password, client: authClient }),
+  loginSecondFactor: (loginId: string, code: string) => request<LoginResult>("POST", "/api/auth/login/second-factor", { loginId, code }),
+  passkeyLoginOptions: (loginId?: string) => request<{ ceremonyId: string; options: PublicKeyCredentialRequestOptionsJSON }>("POST", "/api/auth/passkey/login-options", { loginId }),
+  passkeyLogin: (ceremonyId: string, response: unknown) => request<LoginResult>("POST", "/api/auth/passkey/login", { ceremonyId, response, client: authClient }),
+  logout: () => request<{ ok: true }>("POST", "/api/auth/logout"),
+  account: () => request<AccountView>("GET", "/api/account"),
+  updateAccount: (changes: { name?: string; email?: string }) => request<AuthUser>("PUT", "/api/account", changes),
+  changePassword: (currentPassword: string, newPassword: string) => request<{ ok: true }>("PUT", "/api/account/password", { currentPassword, newPassword }),
+  totpSetup: (password: string) => request<{ secret: string; uri: string }>("POST", "/api/account/totp/setup", { password }),
+  totpEnable: (code: string) => request<{ recoveryCodes: string[] }>("POST", "/api/account/totp/enable", { code }),
+  totpDisable: (password: string) => request<{ ok: true }>("POST", "/api/account/totp/disable", { password }),
+  regenerateRecoveryCodes: (password: string) => request<{ recoveryCodes: string[] }>("POST", "/api/account/recovery-codes", { password }),
+  passkeyRegistrationOptions: () => request<{ ceremonyId: string; options: PublicKeyCredentialCreationOptionsJSON }>("POST", "/api/account/passkeys/options"),
+  addPasskey: (ceremonyId: string, response: unknown, name: string) => request<{ recoveryCodes: string[] | null }>("POST", "/api/account/passkeys", { ceremonyId, response, name }),
+  renamePasskey: (passkeyId: string, name: string) => request<{ ok: true }>("PATCH", `/api/account/passkeys/${encodeURIComponent(passkeyId)}`, { name }),
+  removePasskey: (passkeyId: string) => request<{ ok: true }>("DELETE", `/api/account/passkeys/${encodeURIComponent(passkeyId)}`),
+  endSession: (sessionId: string) => request<{ ok: true }>("DELETE", `/api/account/sessions/${sessionId}`),
+  // Admin
+  listUsers: () => request<{ users: AuthUser[]; invitations: UserInvitation[] }>("GET", "/api/users"),
+  updateUser: (userId: string, changes: { name?: string; role?: "admin" | "member"; disabled?: boolean }) => request<AuthUser>("PUT", `/api/users/${userId}`, changes),
+  deleteUser: (userId: string) => request<{ ok: true }>("DELETE", `/api/users/${userId}`),
+  createResetLink: (userId: string, validityHours: number) => request<{ token: string; expiresAt: number }>("POST", `/api/users/${userId}/reset-link`, { validityHours }),
+  resetSecondFactors: (userId: string) => request<{ ok: true }>("POST", `/api/users/${userId}/reset-second-factors`),
+  transferOwnership: (userId: string) => request<AuthUser>("POST", `/api/users/${userId}/transfer-ownership`),
+  createInvitation: (input: { role: "admin" | "member"; note: string; validityHours: number }) => request<{ token: string; invitation: UserInvitation }>("POST", "/api/invitations", input),
+  deleteInvitation: (invitationId: string) => request<{ ok: true }>("DELETE", `/api/invitations/${invitationId}`),
+  authSettings: () => request<AuthSettings>("GET", "/api/auth/settings"),
+  updateAuthSettings: (changes: Partial<AuthSettings>) => request<AuthSettings>("PUT", "/api/auth/settings", changes),
+  // Invitation / reset links (public)
+  openInvitation: (token: string) => request<OpenInvitation>("GET", `/api/invitations/open/${encodeURIComponent(token)}`),
+  acceptInvitation: (token: string, input: { name?: string; email?: string; password: string }) =>
+    request<LoginResult>("POST", `/api/invitations/open/${encodeURIComponent(token)}`, { ...input, client: authClient }),
+};
+
+/** Link the invited person opens (same origin as this UI, or the remote Core). */
+export const invitationLink = (kind: "invite" | "reset", token: string) => `${coreBaseUrl || window.location.origin}/${kind}/${token}`;
 
 export const api = {
   listTransferFolders: () => request<TransferFolders>("GET", "/api/migration/folders"),
@@ -353,8 +420,9 @@ export function connectEvents(
       onServerEvent(parsedEvent as ServerEvent);
     };
     currentSocket.onerror = () => console.warn(`Harnold: Live-Verbindung zu ${socketUrl.replace(/\?token=.*/, "")} fehlgeschlagen`);
-    currentSocket.onclose = () => {
+    currentSocket.onclose = (closeEvent) => {
       if (socket !== currentSocket) return; // already replaced on purpose
+      if (closeEvent.code === 4401) window.dispatchEvent(new Event(authLostEventName));
       onConnectionChange?.(false, hasConnectedBefore);
       if (!closedByClient) reconnectTimer = window.setTimeout(open, 1500);
     };

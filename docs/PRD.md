@@ -108,7 +108,7 @@ Heute: Artifact erstellen → teilen → Claude Code öffnen → Ordner wählen 
   Agent-Programm und Modell sind nicht global festgelegt: Team-Mitglied, Channel, Postfach und Task dürfen eigenes
   Programm und Modell wählen, leer = erben (siehe [agent-modelle.md](agent-modelle.md)).
 - **Daten:** Projekte im Dateisystem, Metadaten/Sessions/Tasks in SQLite.
-- **Auth:** Server-Betrieb mit Login (Single-User Standard, Multi-User vorbereitet). Lokal ohne Login.
+- **Auth:** Server-Betrieb mit Konten (Passwort, Authenticator-App, Passkeys, Einladungslinks, Rollen Owner/Admin/Mitglied) – siehe `docs/mehrbenutzer.md`. Zugriffs-Token bleibt voller Zugang. Lokal ohne Login.
 
 ## Nicht-Ziele
 

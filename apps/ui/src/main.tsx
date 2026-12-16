@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
-import { TokenGate } from "./components/token-gate";
+import { AuthGate } from "./components/auth/auth-gate";
 import { ErrorBoundary } from "./components/error-boundary";
 import { coreBaseUrl } from "./api";
 import { allowEmbeddedOrigin } from "./lib/embedded-origins";
@@ -10,9 +10,9 @@ import "./styles.css";
 void (coreBaseUrl ? allowEmbeddedOrigin(coreBaseUrl) : Promise.resolve()).finally(() =>
   createRoot(document.getElementById("root")!).render(
     <ErrorBoundary fullPage>
-      <TokenGate>
+      <AuthGate>
         <App />
-      </TokenGate>
+      </AuthGate>
     </ErrorBoundary>,
   ),
 );

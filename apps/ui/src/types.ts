@@ -579,3 +579,38 @@ export type TransferJob = {
 export type LimitWindow = { id: string; label: string; usedPercent: number; resetsAt: number | null };
 export type ProviderLimits = { id: string; label: string; plan?: string; windows: LimitWindow[]; error?: string };
 export type LimitsView = { providers: ProviderLimits[]; fetchedAt: number };
+
+// ---------------------------------------------------------------- People & login (server mode)
+export type AuthClient = "browser" | "device";
+export type UserRole = "owner" | "admin" | "member";
+export type AuthUser = {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  totpEnabled: boolean;
+  passkeyCount: number;
+  recoveryCodesLeft: number;
+  disabled: boolean;
+  createdAt: number;
+  lastLoginAt: number | null;
+};
+export type AuthState = {
+  authRequired: boolean;
+  setupRequired: boolean;
+  /** open = local Core without login; token = access token; user = signed-in person. */
+  via: "open" | "token" | "user" | null;
+  user: AuthUser | null;
+  secondFactorSetupRequired: boolean;
+};
+export type SecondFactorMethod = "totp" | "passkey" | "recovery";
+export type LoginResult =
+  | { ok: true; user: AuthUser; deviceToken?: string; secondFactorSetupRequired: boolean }
+  | { ok: false; secondFactor: { loginId: string; methods: SecondFactorMethod[] } }
+  | { ok: true; signInRequired: true };
+export type AccountSession = { id: string; kind: AuthClient; userAgent: string; ip: string; createdAt: number; lastSeenAt: number; expiresAt: number; current: boolean };
+export type AccountPasskey = { id: string; name: string; createdAt: number; lastUsedAt: number | null };
+export type AccountView = { user: AuthUser; passkeys: AccountPasskey[]; sessions: AccountSession[]; requireSecondFactor: boolean };
+export type UserInvitation = { id: string; kind: "invite" | "reset"; role: "admin" | "member"; note: string; createdBy: string; createdAt: number; expiresAt: number; usedAt: number | null };
+export type OpenInvitation = { kind: "invite" | "reset"; role: "admin" | "member"; note: string; expiresAt: number; email: string | null; name: string | null };
+export type AuthSettings = { requireSecondFactor: boolean; invitationValidityHours: number };

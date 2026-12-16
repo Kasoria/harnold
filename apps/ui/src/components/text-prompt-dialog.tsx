@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t } from "@/lib/i18n";
 
-type TextPromptOptions = { title: string; initialValue?: string; placeholder?: string; confirmLabel?: string };
+/** `password`: masked input, value kept as typed (not trimmed). */
+type TextPromptOptions = { title: string; initialValue?: string; placeholder?: string; confirmLabel?: string; type?: "text" | "password" };
 type PendingPrompt = TextPromptOptions & { resolve: (value: string | null) => void };
 
 let showPrompt: ((pendingPrompt: PendingPrompt) => void) | null = null;
@@ -34,7 +35,8 @@ export function TextPromptDialogHost() {
   }, []);
 
   const answer = (submitted: boolean) => {
-    pendingPrompt?.resolve(submitted && value.trim() ? value.trim() : null);
+    const isPassword = pendingPrompt?.type === "password";
+    pendingPrompt?.resolve(submitted && value.trim() ? (isPassword ? value : value.trim()) : null);
     setPendingPrompt(null);
   };
 
@@ -51,7 +53,7 @@ export function TextPromptDialogHost() {
             answer(true);
           }}
         >
-          <Input autoFocus value={value} placeholder={pendingPrompt?.placeholder} onFocus={(focusEvent) => focusEvent.target.select()} onChange={(changeEvent) => setValue(changeEvent.target.value)} />
+          <Input autoFocus type={pendingPrompt?.type ?? "text"} autoComplete={pendingPrompt?.type === "password" ? "current-password" : undefined} value={value} placeholder={pendingPrompt?.placeholder} onFocus={(focusEvent) => focusEvent.target.select()} onChange={(changeEvent) => setValue(changeEvent.target.value)} />
           <DialogFooter>
             <Button type="submit" disabled={!value.trim()}>
               {pendingPrompt?.confirmLabel ?? t("Speichern")}

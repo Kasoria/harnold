@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import type { AgentBackendsView, AgentRoleSettings, ClaudeAuthStatus, CodexStatus, ProvidersView, ImageProvider, ImageSettings, ImageSettingsView, SttProvider, TtsProvider, VoiceSecretKey, VoiceSettings, VoiceSettingsView } from "@/types";
 import { api, coreBaseUrl } from "@/api";
-import { Brain, Image as ImageIcon, Keyboard, Loader2, Mic, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Brain, CircleUser, Image as ImageIcon, Keyboard, Loader2, Mic, SlidersHorizontal, Sparkles } from "lucide-react";
+import { AccountSection } from "./settings/account-section";
+import { useAuth } from "@/components/auth/auth-gate";
 import { LimitsSection } from "@/components/provider-limits";
 import { AgentConnection } from "@/components/agent-connection";
 import { cn } from "@/lib/utils";
@@ -21,8 +23,8 @@ import { AppVersionSetting } from "@/screens/settings/app-version-setting";
 import { currentLanguage, languages, setLanguage, t, type Language } from "@/lib/i18n";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 
-export type SettingsSection = "claude" | "general" | "voice" | "images" | "memory" | "shortcuts";
-export const settingsSectionNames: SettingsSection[] = ["claude", "general", "shortcuts", "voice", "images", "memory"];
+export type SettingsSection = "account" | "claude" | "general" | "voice" | "images" | "memory" | "shortcuts";
+export const settingsSectionNames: SettingsSection[] = ["account", "claude", "general", "shortcuts", "voice", "images", "memory"];
 
 type SettingsScreenProps = {
   section: SettingsSection;
@@ -48,7 +50,8 @@ type SettingsScreenProps = {
   onError: (unknownError: unknown) => void;
 };
 
-const settingsSections: { value: SettingsSection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+const allSettingsSections: { value: SettingsSection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { value: "account", label: t("Konto"), icon: CircleUser },
   { value: "claude", label: t("Agent"), icon: Sparkles },
   { value: "general", label: t("Allgemein"), icon: SlidersHorizontal },
   { value: "shortcuts", label: t("Tastenkürzel"), icon: Keyboard },
@@ -120,6 +123,9 @@ const secretLabels: Record<VoiceSecretKey, string> = {
 const defaultVoiceSettings: VoiceSettings = { sttProvider: "none", ttsProvider: "none", language: "de", options: {} };
 
 export function SettingsScreen(props: SettingsScreenProps) {
+  // "Konto" only for a signed-in person (server with accounts).
+  const signedInUser = useAuth()?.state.user ?? null;
+  const settingsSections = allSettingsSections.filter((sectionEntry) => sectionEntry.value !== "account" || signedInUser);
   const [coreUrl, setCoreUrl] = useState(safeStorage.getItem("harnold.coreUrl") ?? "");
   const [accessToken, setAccessToken] = useState(safeStorage.getItem("harnold.token") ?? "");
   const [voiceDraft, setVoiceDraft] = useState<VoiceSettings>(defaultVoiceSettings);
@@ -179,8 +185,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
       // Check first, so a wrong address or token shows a clear message instead of a broken app after the reload.
       try {
         const response = await fetch(`${address}/api/auth/check`, { headers: trimmedToken ? { authorization: `Bearer ${trimmedToken}` } : {} });
-        if (response.status === 401) return props.onError(new Error(t("Das Zugriffstoken stimmt nicht.")));
-        if (!response.ok) return props.onError(new Error(t("Der Server antwortet mit Fehler {0}. Läuft dort Harnold in der aktuellen Version?", response.status)));
+        // Without a token the server shows its login after the reload.
+        if (response.status === 401 && trimmedToken) return props.onError(new Error(t("Das Zugriffstoken stimmt nicht.")));
+        if (!response.ok && response.status !== 401) return props.onError(new Error(t("Der Server antwortet mit Fehler {0}. Läuft dort Harnold in der aktuellen Version?", response.status)));
       } catch {
         return props.onError(new Error(t("Keine Verbindung zu {0}. Adresse, Zertifikat und Netzwerk prüfen; der Server braucht die aktuelle Harnold-Version.", address)));
       }
@@ -242,7 +249,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
         detail={
           <div key={activeSection.value} className="mx-auto max-w-xl animate-in px-4 py-5 fade-in duration-200 md:px-6 md:py-6">
             <h2 className="mb-5 text-[15px] font-semibold">{activeSection.label}</h2>
-            {activeSection.value === "claude" ? (
+            {activeSection.value === "account" ? (
+              <AccountSection onError={props.onError} />
+            ) : activeSection.value === "claude" ? (
               <div className="grid gap-6">
                 <AgentConnection
                   backends={props.backends}

@@ -1,10 +1,11 @@
 import { ProviderLimitsList, useProviderLimits } from "@/components/provider-limits";
 import { useRef, useState } from "react";
-import { Blocks, Brain, FolderOpen, CalendarClock, Inbox, Check, ChevronRight, ChevronsUpDown, Layers, Mail, MessageSquare, MessageSquarePlus, MessagesSquare, Moon, Palette, PanelLeftClose, PanelLeftOpen, Play, Plus, Search, Settings, Sun, Users, X } from "lucide-react";
+import { Blocks, Brain, CircleUser, LogOut, FolderOpen, CalendarClock, Inbox, Check, ChevronRight, ChevronsUpDown, Layers, Mail, MessageSquare, MessageSquarePlus, MessagesSquare, Moon, Palette, PanelLeftClose, PanelLeftOpen, Play, Plus, Search, Settings, Sun, Users, X } from "lucide-react";
 import { conversationRootId, conversationMembers } from "@/lib/session-versions";
 import { Switch } from "@/components/ui/switch";
 import type { Environment, Project, Session, Task } from "@/types";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { logout, useAuth } from "@/components/auth/auth-gate";
 import { cn } from "@/lib/utils";
 import type { ScreenName } from "@/hooks/use-hash-route";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -457,6 +458,7 @@ export function AppSidebar(props: AppSidebarProps) {
       <SidebarLimits environmentId={props.activeEnvironmentId} onOpen={() => props.onOpenScreen("settings")} />
 
       <div className="flex items-center gap-1 border-t p-2">
+        <AccountMenu side="top" triggerClassName="flex size-8 shrink-0 items-center justify-center rounded-md hover:bg-foreground/5" />
         <button
           className={cn(rowClassName, props.activeScreen === "settings" ? activeRowClassName : "text-muted-foreground hover:text-foreground")}
           onClick={() => props.onOpenScreen("settings")}
@@ -470,6 +472,34 @@ export function AppSidebar(props: AppSidebarProps) {
         </label>
       </div>
     </aside>
+  );
+}
+
+/** Signed-in person (server with accounts): avatar with account menu. */
+function AccountMenu(props: { side: "top" | "right"; triggerClassName: string }) {
+  const signedInUser = useAuth()?.state.user;
+  if (!signedInUser) return null;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button className={props.triggerClassName} aria-label={t("Konto")} title={signedInUser.name}>
+          <ProjectAvatar name={signedInUser.name} icon={null} className="size-6 rounded-full text-[11px]" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side={props.side} align="start" className="w-56">
+        <DropdownMenuLabel className="grid font-normal">
+          <span className="truncate text-[13px] font-medium">{signedInUser.name}</span>
+          <span className="truncate text-[11.5px] text-muted-foreground">{signedInUser.email}</span>
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem className="text-[13px]" onSelect={() => (window.location.hash = "#/settings/account")}>
+          <CircleUser className="size-4" /> {t("Konto")}
+        </DropdownMenuItem>
+        <DropdownMenuItem className="text-[13px]" onSelect={() => void logout()}>
+          <LogOut className="size-4" /> {t("Abmelden")}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -659,6 +689,7 @@ function SidebarRail(props: AppSidebarProps) {
       </div>
 
       <div className="flex flex-col items-center gap-0.5 border-t py-2">
+        <AccountMenu side="right" triggerClassName={railButtonClassName} />
         <RailButton label={props.darkMode ? t("Heller Modus") : t("Dunkler Modus")} onClick={() => props.onDarkModeChange(!props.darkMode)}>
           {props.darkMode ? <Sun className="size-4" /> : <Moon className="size-4" />}
         </RailButton>

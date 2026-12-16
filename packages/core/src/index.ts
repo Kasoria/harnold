@@ -61,8 +61,10 @@ import { createProjectRecord } from "./setup-tools.ts";
 import { managedFiles, resolveManagedFile } from "./managed-files.ts";
 import { languageSettings, parseLanguage, runWithLanguage, t } from "./i18n.ts";
 import { expandHomePath } from "./platform.ts";
+import { authErrorResponse, authMiddleware, registerAuthRoutes, type AuthEnv } from "./auth/routes.ts";
+import { authSessionStore } from "./auth/store.ts";
 
-const app = new Hono();
+const app = new Hono<AuthEnv>();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
 const mimeTypesByExtension: Record<string, string> = {
@@ -152,21 +154,21 @@ app.use("*", async (context, next) => {
   await next();
 });
 
-// --- Auth (only active when HARNOLD_TOKEN is set) ---
-app.use("*", async (context, next) => {
-  // /mcp/<token>/… is called by agent programs on this machine; the one-turn token in the URL is its secret.
-  if (!config.accessToken || context.req.path.startsWith("/mcp/")) return next();
-  // The UI shell (HTML/JS/CSS) is public code without data: it must load so the UI can ask for the token.
-  const isDataPath = /^\/(api|ws|preview|design-systems)(\/|$)/.test(context.req.path);
-  if (context.req.method === "GET" && !isDataPath) return next();
-  const bearerToken = context.req.header("authorization")?.replace(/^Bearer /, "");
-  const queryToken = context.req.query("token");
-  if (bearerToken === config.accessToken || queryToken === config.accessToken) return next();
-  return context.json({ error: t("Nicht autorisiert") }, 401);
-});
+// --- Auth (only active when HARNOLD_TOKEN is set): access token, user sessions (cookie or device token) ---
+app.use("*", authMiddleware);
 
-/** Token check for the login screen: passes the auth middleware above only with a valid token (or none required). */
+/** Kept for older desktop apps: passes the auth middleware only when signed in (or no login required). */
 app.get("/api/auth/check", (context) => context.json({ ok: true, tokenRequired: Boolean(config.accessToken) }));
+registerAuthRoutes(app);
+
+/** Closes a WebSocket as soon as the user session it was opened with ends (logout, revoked, account disabled). */
+function closeWithAuthSession(principal: AuthEnv["Variables"]["principal"] | undefined, socket: { close: (code?: number, reason?: string) => void }): () => void {
+  if (principal?.kind !== "user") return () => undefined;
+  const authSessionId = principal.session.id;
+  return authSessionStore.onEnd((endedSessionIds) => {
+    if (endedSessionIds.includes(authSessionId)) socket.close(4401, "signed out");
+  });
+}
 
 /** Server mode: tells the UI whether a newer release exists (and, for Docker, whether its image is already published). */
 app.get("/api/update-check", async (context) => {
@@ -271,6 +273,8 @@ const redactPaths = (message: string): string => {
 };
 
 app.onError((requestError, context) => {
+  const authResponse = authErrorResponse(requestError, context);
+  if (authResponse) return authResponse;
   console.error("[api]", requestError);
   // Validation errors are about the request itself – field names are safe and useful.
   if (requestError instanceof z.ZodError) {
@@ -1450,9 +1454,12 @@ app.get(
   "/ws/terminals/:terminalId",
   upgradeWebSocket((context) => {
     const terminalId = context.req.param("terminalId") ?? "";
+    const principal = context.get("principal");
     let connection: ReturnType<typeof attachTerminal> = null;
+    let stopWatchingSession: (() => void) | undefined;
     return {
       onOpen(_openEvent, socket) {
+        stopWatchingSession = closeWithAuthSession(principal, socket);
         connection = attachTerminal(terminalId, (message) => socket.send(JSON.stringify(message)));
         if (!connection) socket.close(4404, "terminal not found");
       },
@@ -1464,6 +1471,7 @@ app.get(
         }
       },
       onClose() {
+        stopWatchingSession?.();
         connection?.detach();
       },
     };
@@ -1480,11 +1488,14 @@ app.post("/api/dev-servers/:port/open", async (context) => {
 // --- Live events ---
 app.get(
   "/ws",
-  upgradeWebSocket(() => {
+  upgradeWebSocket((context) => {
+    const principal = context.get("principal");
     let unsubscribe: (() => void) | undefined;
+    let stopWatchingSession: (() => void) | undefined;
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     return {
       onOpen(_openEvent, socket) {
+        stopWatchingSession = closeWithAuthSession(principal, socket);
         unsubscribe = eventHub.subscribe((serverEvent) => socket.send(JSON.stringify(serverEvent)));
         // Heartbeat: lets the UI notice a half-dead connection (proxy/NAT dropped it silently) and reconnect.
         heartbeatTimer = setInterval(() => {
@@ -1492,6 +1503,7 @@ app.get(
         }, 15_000);
       },
       onClose() {
+        stopWatchingSession?.();
         unsubscribe?.();
         clearInterval(heartbeatTimer);
       },

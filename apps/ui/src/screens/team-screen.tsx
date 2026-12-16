@@ -16,6 +16,12 @@ import { Combobox } from "@/components/ui/combobox";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 import { toast } from "@/lib/toast";
 import { UnitModelLabel } from "@/components/unit-model-label";
+import { SegmentedControl } from "@/components/segmented-control";
+import { useAuth } from "@/components/auth/auth-gate";
+import { PeopleView } from "./people-view";
+
+/** Selection prefix of the "Menschen" tab: "people", "people/<userId>", "people/invite", "people/settings". */
+const peoplePrefix = "people";
 
 const everywhereValue = "__everywhere__";
 
@@ -135,6 +141,9 @@ function TeamAgentEditor(props: {
 
 /** Several agents (experts) per environment. Chats can be with one of them; they ask each other via team_ask. */
 export function TeamScreen(props: TeamScreenProps) {
+  // People management: server with accounts, signed in as owner/admin or with the access token.
+  const authState = useAuth()?.state;
+  const canManagePeople = Boolean(authState?.authRequired && (authState.via === "token" || (authState.user && authState.user.role !== "member")));
   const selectedAgent = props.agents.find((agent) => agent.id === props.selection) ?? null;
   const environmentNameOf = (environmentId: string | null) =>
     environmentId ? (props.environments.find((environment) => environment.id === environmentId)?.name ?? "—") : t("Alle Umgebungen");
@@ -175,16 +184,41 @@ export function TeamScreen(props: TeamScreenProps) {
       />
     );
 
+  const peopleTabOpen = canManagePeople && (props.selection === peoplePrefix || Boolean(props.selection?.startsWith(`${peoplePrefix}/`)));
+  const peopleSelection = props.selection?.startsWith(`${peoplePrefix}/`) ? props.selection.slice(peoplePrefix.length + 1) : null;
+
   return (
     <ScreenLayout
       title={t("Team")}
-      description={t("Agenten je Umgebung, die zusammenarbeiten.")}
+      description={canManagePeople ? undefined : t("Agenten je Umgebung, die zusammenarbeiten.")}
+      tabs={
+        canManagePeople ? (
+          <SegmentedControl
+            className="w-56 max-md:w-full"
+            options={[
+              { value: "agents", label: t("Agents") },
+              { value: "people", label: t("Menschen") },
+            ]}
+            value={peopleTabOpen ? "people" : "agents"}
+            onValueChange={(tab) => props.onSelect(tab === "people" ? peoplePrefix : null)}
+          />
+        ) : undefined
+      }
       actions={
-        <Button size="sm" variant="secondary" onClick={() => props.onSelect("new")}>
-          <Plus className="size-3.5" /> {t("Teammitglied hinzufügen")}
-        </Button>
+        peopleTabOpen ? (
+          <Button size="sm" variant="secondary" onClick={() => props.onSelect(`${peoplePrefix}/invite`)}>
+            <Plus className="size-3.5" /> {t("Jemanden einladen")}
+          </Button>
+        ) : (
+          <Button size="sm" variant="secondary" onClick={() => props.onSelect("new")}>
+            <Plus className="size-3.5" /> {t("Teammitglied hinzufügen")}
+          </Button>
+        )
       }
     >
+      {peopleTabOpen ? (
+        <PeopleView selection={peopleSelection} onSelect={(selection) => props.onSelect(selection ? `${peoplePrefix}/${selection}` : peoplePrefix)} onError={props.onError} />
+      ) : (
       <MasterDetail
         detailOpen={props.selection === "new" || Boolean(selectedAgent)}
         onBack={() => props.onSelect(null)}
@@ -207,6 +241,7 @@ export function TeamScreen(props: TeamScreenProps) {
         }
         detail={detail}
       />
+      )}
     </ScreenLayout>
   );
 }

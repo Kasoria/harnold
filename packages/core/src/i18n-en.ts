@@ -96,6 +96,7 @@ export const englishTexts: Record<string, string> = {
   "Projekt des Tasks existiert nicht mehr": "The task's project no longer exists",
   "Projekt fehlt": "Project missing",
   "Umgebung fehlt": "Environment missing",
+  "Neuer MCP-Server: name und transport angeben.": "New MCP server: pass name and transport.",
   "Ohne Wert in der Umgebung: {0}": "No value in the environment: {0}",
   "Dieses Projekt gehört zu keiner Umgebung – environmentId angeben (environment_list).": "This project belongs to no environment – pass environmentId (environment_list).",
   "Projekt gehört zu keiner Umgebung": "Project belongs to no environment",

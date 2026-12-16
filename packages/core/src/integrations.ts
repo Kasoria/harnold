@@ -224,6 +224,13 @@ export const mcpServerStore = {
     eventHub.publish({ type: "integrations_changed" });
     return mcpServerStore.get(id)!;
   },
+  /** Only the on/off switch; definition and secrets stay. */
+  setEnabled(serverId: string, enabled: boolean): McpServer {
+    if (!mcpServerStore.get(serverId)) throw new Error(t("Server nicht gefunden"));
+    database.prepare("UPDATE mcp_servers SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, serverId);
+    eventHub.publish({ type: "integrations_changed" });
+    return mcpServerStore.get(serverId)!;
+  },
   remove(serverId: string): void {
     database.prepare("DELETE FROM mcp_servers WHERE id = ?").run(serverId);
     lastTestResults.delete(serverId);

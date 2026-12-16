@@ -48,7 +48,7 @@ Harnold einrichten (Tools harnold): Der Nutzer kann Harnold komplett im Chat ein
 - Projekte: project_create, project_update (Name, Emoji-Icon), project_set_environment.
 - Kontext: memory_write für Notizen, memory_add_file für Dateien (z. B. Anhänge dieser Nachricht), memory_add_folder für Ordner des Servers – Ebene "project", "environment" (alle Projekte der Umgebung) oder "workspace" (alle Projekte). HARNOLD.md einer Ebene = dauerhafte Anweisungen.
 - Einstellungen: settings_overview zeigt den Stand, settings_update ändert Standardmodell, Quick-Chat-Aufräumen, Memory (Ordner, Embeddings), Bilder und Sprache – auch API-Keys, wenn der Nutzer sie nennt.
-- Integrationen: mcp_server_save/mcp_server_delete, skill_create/skill_delete, skill_set_enabled, plugin_list/plugin_set_enabled/plugin_add_folder/plugin_remove_folder. Channels: channel_save/channel_delete. Postfächer: mail_inbox_save/mail_inbox_delete (Auftrag, Ton, Signatur, Absender-Filter, eigenes Modell).
+- Integrationen: mcp_server_save/mcp_server_set_enabled/mcp_server_delete, skill_create/skill_delete, skill_set_enabled, plugin_list/plugin_set_enabled/plugin_add_folder/plugin_remove_folder. Channels: channel_save/channel_delete. Postfächer: mail_inbox_save/mail_inbox_delete (Auftrag, Ton, Signatur, Absender-Filter, eigenes Modell).
 - Agenten und Einheiten können ein eigenes Agent-Programm und Modell bekommen (backendId/model bei team_save, channel_save, task_save, mail_inbox_save): null = wie Einstellungen/Umgebung.
 - Löschen (immer über die Freigabe): project_delete, session_delete, team_delete, memory_delete, skill_delete, plugin_remove_folder.
 - API-Keys und Tokens nie in Antworten wiederholen, nur bestätigen, dass sie gesetzt sind.
@@ -208,28 +208,66 @@ export function createSetupTools(project: Project, safely: Safely) {
     // ------------------------------------------------------------ Integrations
     tool(
       "mcp_server_save",
-      "Legt einen MCP-Server an oder ändert ihn (serverId). stdio: command + args; http/sse: url. env/headers sind geheim. scope: workspace = alle Projekte, environment = alle Projekte einer Umgebung (environmentId, Standard: Umgebung dieses Projekts), project = nur dieses Projekt. Bei gleichem Namen gilt Projekt vor Umgebung vor Workspace. In env/headers/args/url füllt ${NAME} beim Start den Wert einer Variable/eines Kontos der Umgebung des Projekts ein (z. B. Authorization: \"Bearer ${STRIPE_API_KEY}\") – so wird kein Key in die Konfiguration kopiert.",
+      "Legt einen MCP-Server an oder ändert ihn (serverId aus integration_list). Beim Ändern bleibt alles Weggelassene wie gespeichert – auch env/headers: angegebene Schlüssel werden ersetzt, removeEnvKeys/removeHeaderKeys entfernen welche. Nur ein/aus: mcp_server_set_enabled. Neu: name + transport; stdio: command + args; http/sse: url. env/headers sind geheim. scope: workspace = alle Projekte, environment = alle Projekte einer Umgebung (environmentId, Standard: Umgebung dieses Projekts), project = nur dieses Projekt. Bei gleichem Namen gilt Projekt vor Umgebung vor Workspace. In env/headers/args/url füllt ${NAME} beim Start den Wert einer Variable/eines Kontos der Umgebung des Projekts ein (z. B. Authorization: \"Bearer ${STRIPE_API_KEY}\") – so wird kein Key in die Konfiguration kopiert.",
       {
         serverId: z.string().optional(),
-        name: z.string(),
-        scope: z.enum(["workspace", "environment", "project"]).default("workspace"),
+        name: z.string().optional(),
+        scope: z.enum(["workspace", "environment", "project"]).optional(),
         environmentId: z.string().optional(),
-        transport: z.enum(["stdio", "http", "sse"]),
-        command: z.string().default(""),
-        args: z.array(z.string()).default([]),
-        url: z.string().default(""),
-        env: z.record(z.string(), z.string()).default({}),
-        headers: z.record(z.string(), z.string()).default({}),
-        autoAllow: z.boolean().default(false),
-        enabled: z.boolean().default(true),
+        transport: z.enum(["stdio", "http", "sse"]).optional(),
+        command: z.string().optional(),
+        args: z.array(z.string()).optional(),
+        url: z.string().optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        removeEnvKeys: z.array(z.string()).optional(),
+        removeHeaderKeys: z.array(z.string()).optional(),
+        autoAllow: z.boolean().optional(),
+        enabled: z.boolean().optional(),
       },
-      safely(({ serverId, environmentId, ...serverFields }) => {
-        const targetEnvironmentId = serverFields.scope === "environment" ? (environmentId ?? environmentStore.environmentIdForProject(project.id)) : null;
-        if (serverFields.scope === "environment" && !targetEnvironmentId) throw new Error(t("Dieses Projekt gehört zu keiner Umgebung – environmentId angeben (environment_list)."));
-        const serverInput = mcpServerInputSchema.parse({ ...serverFields, projectId: serverFields.scope === "project" ? project.id : null, environmentId: targetEnvironmentId });
-        const savedServer = mcpServerStore.save(serverInput, serverId);
+      safely((changes) => {
+        const existingServer = changes.serverId ? mcpServerStore.get(changes.serverId) : undefined;
+        if (changes.serverId && !existingServer) throw new Error(t("Server nicht gefunden"));
+        if (!existingServer && (!changes.name || !changes.transport)) throw new Error(t("Neuer MCP-Server: name und transport angeben."));
+        const scope = changes.scope ?? existingServer?.scope ?? "workspace";
+        const scopeUnchanged = existingServer?.scope === scope;
+        const environmentId =
+          scope !== "environment" ? null : (changes.environmentId ?? (scopeUnchanged ? existingServer?.environmentId : null) ?? environmentStore.environmentIdForProject(project.id));
+        if (scope === "environment" && !environmentId) throw new Error(t("Dieses Projekt gehört zu keiner Umgebung – environmentId angeben (environment_list)."));
+        const projectId = scope !== "project" ? null : changes.scope || !scopeUnchanged ? project.id : (existingServer?.projectId ?? project.id);
+        // Stored secrets are sent back as "" (= keep); given keys replace, removed keys drop.
+        const mergeSecrets = (storedKeys: string[], given: Record<string, string> | undefined, removedKeys: string[] | undefined) => {
+          const removed = new Set(removedKeys ?? []);
+          const merged = Object.fromEntries(storedKeys.filter((key) => !removed.has(key)).map((key) => [key, ""]));
+          for (const [key, value] of Object.entries(given ?? {})) if (!removed.has(key)) merged[key] = value;
+          return merged;
+        };
+        const serverInput = mcpServerInputSchema.parse({
+          name: changes.name ?? existingServer?.name,
+          scope,
+          projectId,
+          environmentId,
+          transport: changes.transport ?? existingServer?.transport,
+          command: changes.command ?? existingServer?.command ?? "",
+          args: changes.args ?? existingServer?.args ?? [],
+          url: changes.url ?? existingServer?.url ?? "",
+          env: mergeSecrets(Object.keys(existingServer?.env ?? {}), changes.env, changes.removeEnvKeys),
+          headers: mergeSecrets(Object.keys(existingServer?.headers ?? {}), changes.headers, changes.removeHeaderKeys),
+          autoAllow: changes.autoAllow ?? existingServer?.autoAllow ?? false,
+          enabled: changes.enabled ?? existingServer?.enabled ?? true,
+        });
+        const savedServer = mcpServerStore.save(serverInput, changes.serverId);
         eventHub.publish({ type: "integrations_changed" });
         return textResult(`MCP-Server „${savedServer.name}“ gespeichert (id ${savedServer.id}). Gilt ab der nächsten Nachricht.`);
+      }),
+    ),
+    tool(
+      "mcp_server_set_enabled",
+      "Schaltet einen MCP-Server ein oder aus (id aus integration_list); alles andere bleibt, auch die Keys.",
+      { serverId: z.string(), enabled: z.boolean() },
+      safely(({ serverId, enabled }) => {
+        const savedServer = mcpServerStore.setEnabled(serverId, enabled);
+        return textResult(`${savedServer.name}: ${enabled ? "aktiv" : "aus"}. Gilt ab der nächsten Nachricht.`);
       }),
     ),
     tool(

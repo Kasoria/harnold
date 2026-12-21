@@ -428,7 +428,11 @@ export type AgentRuntimeStatus = {
   updateHint: string;
   /** Harnold can fetch the program itself. */
   downloadable: boolean;
-  download: { running: boolean; receivedBytes: number; totalBytes: number; error?: string };
+  /** Newest published version, when Harnold can update the program itself. */
+  latestVersion?: string;
+  /** A newer version is published and one click installs it. */
+  updateAvailable: boolean;
+  download: { running: boolean; receivedBytes: number; totalBytes: number; error?: string; targetVersion?: string };
 };
 
 /** What the UI may offer for an agent program; features it lacks are hidden. */
@@ -477,6 +481,8 @@ export type ClaudeAuthStatus = {
   loginPending: boolean;
   ready: boolean;
   runtime: AgentRuntimeStatus;
+  /** Models the Claude account can use (reported by Claude Code / the API, else a built-in fallback). */
+  models: { value: string; label: string; description?: string }[];
 };
 
 export type ImageProvider = "none" | "gemini" | "openai";

@@ -45,7 +45,8 @@ import { gitBranches, gitCommit, gitCreateBranch, gitDiff, gitDiscard, gitInit, 
 import { listProjectRoots, readRootDirectory, repositoryTopLevel, resolveInsideProjectRoot, resolveProjectRoot } from "./project-roots.ts";
 import { applySessionWorktree, createSessionWorktree, removeSessionWorktree, sessionWorktreeStatus } from "./worktrees.ts";
 import { harnoldMcp } from "./mcp-http.ts";
-import { agentModelSettings, claudeAuth, claudeProfileForEnvironment, claudeSettingsSchema, defaultClaudeProfile } from "./claude-auth.ts";
+import { agentModelSettings, claudeAuth, claudeExecutable, claudeProfileForEnvironment, claudeSettingsSchema, defaultClaudeProfile } from "./claude-auth.ts";
+import { claudeModels } from "./claude-models.ts";
 import { agentRuntimes } from "./agent-runtimes.ts";
 import { teamAgentInputSchema, teamStore } from "./agents.ts";
 import { generateImages, imageConfig, imageRequestSchema, imageSecretKeys, imageSettingsSchema } from "./image-generation.ts";
@@ -1388,7 +1389,11 @@ app.get("/api/limits", async (context) => {
 });
 
 app.post("/api/runtimes/:runtimeId/download", (context) => {
-  agentRuntimes.download(z.enum(["claude-code"]).parse(context.req.param("runtimeId")));
+  agentRuntimes.download(z.enum(["claude-code", "codex"]).parse(context.req.param("runtimeId")));
+  return context.json({ ok: true });
+});
+app.post("/api/runtimes/:runtimeId/update", (context) => {
+  agentRuntimes.update(z.enum(["claude-code", "codex"]).parse(context.req.param("runtimeId")));
   return context.json({ ok: true });
 });
 
@@ -1408,6 +1413,7 @@ app.put("/api/settings/model", async (context) => {
   return context.json({ defaultModel: agentModelSettings.write(body.defaultModel, backendId) });
 });
 
+app.post("/api/claude/models/refresh", async (context) => context.json(await claudeAuth.refreshModels()));
 app.put("/api/claude/settings", async (context) => context.json(await claudeAuth.save(claudeSettingsSchema.parse(await context.req.json()))));
 
 // --- Rollen: welches Agent-Programm/Modell für Unterhaltungen und für Hintergrundläufe ---
@@ -1857,6 +1863,10 @@ startMemory();
 startQuickChatCleanup();
 importLegacyProjectDesignSystems();
 watchDesignSystems();
+agentRuntimes.onInstalled((runtimeId) => {
+  if (runtimeId === "claude-code") void claudeAuth.refreshModels().catch(() => undefined);
+});
+claudeModels.startAutoRefresh({ executablePath: claudeExecutable, environment: () => claudeAuth.agentEnvironment(), apiKey: () => claudeAuth.apiKeyInUse() });
 
 const server = serve({ fetch: app.fetch, hostname: config.host, port: config.port }, (address) => {
   console.log(`Harnold Core läuft auf http://${config.host}:${address.port}`);

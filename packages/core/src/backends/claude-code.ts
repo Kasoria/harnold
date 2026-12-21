@@ -6,6 +6,7 @@ import { environmentStore } from "../environments.ts";
 import { environmentMemoryDirectory, memoryConfig } from "../memory.ts";
 import { agentIntegrationOptions } from "../integrations.ts";
 import { agentModelSettings, claudeAuth, claudeExecutable } from "../claude-auth.ts";
+import { claudeModels } from "../claude-models.ts";
 import { agentCommands } from "../slash-commands.ts";
 import { agentPluginOptions } from "../plugins.ts";
 import { recordClaudeMcpServers } from "../mcp-discovery.ts";
@@ -459,6 +460,12 @@ async function* turnEventsFrom(liveSession: LiveSession, turnMessages: AsyncQueu
         .supportedCommands()
         .then((reportedCommands) => agentCommands.remember(liveSession.projectId, reportedCommands, terminalOnlyNames))
         .catch(() => undefined);
+      // Only the workspace's own Claude login: environment accounts or custom providers may see other models.
+      if (liveSession.settingsLocation.env.CLAUDE_CONFIG_DIR === process.env.CLAUDE_CONFIG_DIR && !liveSession.settingsLocation.env.ANTHROPIC_BASE_URL)
+        liveSession.agentQuery
+          .supportedModels()
+          .then((reportedModels) => claudeModels.remember(reportedModels))
+          .catch(() => undefined);
     }
     yield* eventsFor(liveSession.projectId, agentMessage, turnTracking);
     if (agentMessage.type === "assistant" && !agentMessage.parent_tool_use_id) {

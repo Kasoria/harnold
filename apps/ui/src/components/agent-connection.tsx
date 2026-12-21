@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Bot, CheckCircle2, ExternalLink, KeyRound, Loader2, LogIn, LogOut, Sparkles } from "lucide-react";
+import { Bot, CheckCircle2, ExternalLink, KeyRound, Loader2, LogIn, LogOut, RefreshCw, Sparkles } from "lucide-react";
 import { api } from "@/api";
 import type { AgentBackendId, AgentBackendsView, ClaudeAuthStatus, CodexStatus, ProvidersView } from "@/types";
 import { Button } from "@/components/ui/button";
@@ -180,6 +180,7 @@ export function AgentConnection(props: AgentConnectionProps) {
   const [selectedId, setSelectedId] = useState<AgentBackendId | null>(null);
   const [busy, setBusy] = useState(false);
   const [shownModel, setShownModel] = useState<string | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const shownId = selectedId ?? backends?.activeId;
 
   useEffect(() => {
@@ -201,6 +202,20 @@ export function AgentConnection(props: AgentConnectionProps) {
         if (shownId === backends.activeId) props.onDefaultModelChange?.(defaultModel);
       })
       .catch(onError);
+
+  // Claude's own models (not a custom provider's): Claude Code / the API is asked again.
+  const canRefreshClaudeModels = shownId === "claude-code" && props.claudeStatus?.providerId === "claude";
+  const refreshClaudeModels = async () => {
+    setRefreshingModels(true);
+    try {
+      await api.refreshClaudeModels();
+      props.onClaudeStatusChange(await api.readClaudeStatus());
+    } catch (refreshError) {
+      onError(refreshError);
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
 
   const activate = async (backendId: AgentBackendId) => {
     setBusy(true);
@@ -281,7 +296,14 @@ export function AgentConnection(props: AgentConnectionProps) {
 
       {shownModel !== null && shownModels.length > 0 && (
         <FormField label={t("Standardmodell von {0}", shownBackend?.name ?? "")}>
-          <ModelSelect models={shownModels} value={shownModel} onChange={(model) => void saveModel(model)} />
+          <div className="flex flex-wrap items-center gap-2">
+            <ModelSelect models={shownModels} value={shownModel} onChange={(model) => void saveModel(model)} />
+            {canRefreshClaudeModels && (
+              <Button type="button" size="sm" variant="ghost" className="h-8 gap-1.5 text-[12px] text-muted-foreground" disabled={refreshingModels} onClick={() => void refreshClaudeModels()}>
+                {refreshingModels ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />} {t("Modellliste aktualisieren")}
+              </Button>
+            )}
+          </div>
         </FormField>
       )}
     </div>

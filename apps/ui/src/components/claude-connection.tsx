@@ -139,6 +139,21 @@ const runtimeSourceLabels: Record<NonNullable<AgentRuntimeStatus["source"]>, str
   configured: t("fest eingestellt"),
 };
 
+function RuntimeDownloadProgress(props: { download: AgentRuntimeStatus["download"] }) {
+  const { download } = props;
+  return (
+    <div className="grid gap-1">
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className="h-full bg-primary transition-[width]" style={{ width: download.totalBytes ? `${Math.min(100, (download.receivedBytes / download.totalBytes) * 100)}%` : "30%" }} />
+      </div>
+      <span className="text-[12px] text-muted-foreground">
+        {megabytes(download.receivedBytes)}
+        {download.totalBytes ? ` von ${megabytes(download.totalBytes)}` : ""} {t("geladen …")}
+      </span>
+    </div>
+  );
+}
+
 /**
  * The Claude Code program. Harnold uses an existing install; downloading one is the user's explicit choice.
  * Returns the found-line when present, otherwise the choice (install yourself / download).
@@ -159,16 +174,33 @@ export function AgentRuntimeSection(props: { runtime: AgentRuntimeStatus; onRech
   };
 
   if (runtime.found) {
+    const { download } = runtime;
     return (
-      <div className="grid gap-1 text-[12px] text-muted-foreground">
-        <span title={runtime.executablePath}>
-          {runtime.name} {runtime.version ?? ""} · {runtimeSourceLabels[runtime.source ?? "installed"]}
-        </span>
-        {runtime.outdated && (
+      <div className="grid gap-1.5 text-[12px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span title={runtime.executablePath}>
+            {runtime.name} {runtime.version ?? ""} · {runtimeSourceLabels[runtime.source ?? "installed"]}
+            {!runtime.updateAvailable && runtime.latestVersion && !download.running && <span className="text-status-running"> · {t("aktuell")}</span>}
+          </span>
+          {runtime.updateAvailable && !download.running && (
+            <Button type="button" size="sm" variant="secondary" className="h-7 gap-1.5 text-[12px]" onClick={() => api.updateRuntime(runtime.id).catch(onError)}>
+              <Download className="size-3.5" /> {t("Auf {0} aktualisieren", runtime.latestVersion ?? "")}
+            </Button>
+          )}
+          {!runtime.updateAvailable && !download.running && (
+            <Button type="button" size="sm" variant="ghost" className="h-7 gap-1.5 text-[12px]" disabled={checking} onClick={() => void recheck()}>
+              {checking ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />} {t("Nach Updates suchen")}
+            </Button>
+          )}
+        </div>
+        {download.running && <RuntimeDownloadProgress download={download} />}
+        {download.error && <p className="text-destructive">{t("Update fehlgeschlagen:")} {download.error}</p>}
+        {runtime.outdated && !runtime.updateAvailable && (
           <span>
             {t("Älter als empfohlen (")}{runtime.recommendedVersion}{t(") – aktualisieren mit")} <code className="font-mono">{runtime.updateHint}</code>
           </span>
         )}
+        {runtime.updateAvailable && <span>{t("Laufende Unterhaltungen arbeiten mit der alten Version weiter, neue nutzen die neue.")}</span>}
       </div>
     );
   }
@@ -198,20 +230,12 @@ export function AgentRuntimeSection(props: { runtime: AgentRuntimeStatus; onRech
       {runtime.downloadable && (
       <div className="grid gap-1.5 text-[13px]">
         <span className="font-medium">{t("Oder von Harnold laden")}</span>
-        <span className="text-[12px] text-muted-foreground">{t("Nur für Harnold, Version")} {runtime.recommendedVersion}. Download ca. 165 MB, belegt ca. 360 MB.</span>
+        <span className="text-[12px] text-muted-foreground">
+          {t("Nur für Harnold, Version")} {runtime.id === "codex" ? (runtime.latestVersion ?? t("aktuell")) : runtime.recommendedVersion}.
+          {runtime.id === "claude-code" && " Download ca. 165 MB, belegt ca. 360 MB."}
+        </span>
         {download.running ? (
-          <div className="grid gap-1">
-            <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full bg-primary transition-[width]"
-                style={{ width: download.totalBytes ? `${Math.min(100, (download.receivedBytes / download.totalBytes) * 100)}%` : "30%" }}
-              />
-            </div>
-            <span className="text-[12px] text-muted-foreground">
-              {megabytes(download.receivedBytes)}
-              {download.totalBytes ? ` von ${megabytes(download.totalBytes)}` : ""} {t("geladen …")}
-            </span>
-          </div>
+          <RuntimeDownloadProgress download={download} />
         ) : (
           <div>
             <Button type="button" size="sm" variant="secondary" onClick={() => api.downloadRuntime(runtime.id).catch(onError)}>

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { startAuthentication } from "@simplewebauthn/browser";
+import { browserSupportsWebAuthnAutofill, startAuthentication, WebAuthnAbortService } from "@simplewebauthn/browser";
 import { Fingerprint, KeyRound, Loader2 } from "lucide-react";
 import { authApi, authClient, authLostEventName, clearStoredToken, storeDeviceToken } from "@/api";
 import type { AuthState, LoginResult, OpenInvitation, SecondFactorMethod } from "@/types";
@@ -114,6 +114,45 @@ function LoginScreen() {
   const [error, setError] = useState("");
   const [secondFactor, setSecondFactor] = useState<{ loginId: string; methods: SecondFactorMethod[] } | null>(null);
   const [tokenMode, setTokenMode] = useState(false);
+  // Bumped after a passkey button flow ended, so the autofill offer is set up again.
+  const [autofillRound, setAutofillRound] = useState(0);
+  const offersPasskeys = authClient === "browser" && passkeysSupported();
+
+  /**
+   * Passkeys in the autofill of the e-mail field ("conditional UI"). On iOS this is the reliable way to reach
+   * passkeys of third-party apps (Bitwarden, 1Password …): they show up above the keyboard, no QR-code sheet.
+   * The request stays open in the background; it is renewed before the server forgets its challenge.
+   */
+  useEffect(() => {
+    if (!offersPasskeys || tokenMode || secondFactor) return;
+    let stopped = false;
+    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    const offerPasskeys = async () => {
+      if (stopped || !(await browserSupportsWebAuthnAutofill().catch(() => false))) return;
+      renewTimer = setTimeout(() => void offerPasskeys(), 4 * 60_000);
+      try {
+        const { ceremonyId, options } = await authApi.passkeyLoginOptions();
+        if (stopped) return;
+        const credential = await startAuthentication({ optionsJSON: options, useBrowserAutofill: true });
+        clearTimeout(renewTimer);
+        setBusy(true);
+        completeLogin(await authApi.passkeyLogin(ceremonyId, credential));
+      } catch (autofillError) {
+        // Aborted = renewed, the button took over, or the screen changed – nothing to show.
+        if (!stopped && !isPasskeyCancel(autofillError)) {
+          clearTimeout(renewTimer);
+          setBusy(false);
+          setError(errorText(autofillError));
+        }
+      }
+    };
+    void offerPasskeys();
+    return () => {
+      stopped = true;
+      clearTimeout(renewTimer);
+      WebAuthnAbortService.cancelCeremony();
+    };
+  }, [offersPasskeys, tokenMode, secondFactor, autofillRound]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -134,10 +173,15 @@ function LoginScreen() {
       else completeLogin(result);
     });
 
+  // The button's request replaces the autofill one (one WebAuthn request at a time); afterwards autofill is offered again.
   const signInWithPasskey = () =>
     run(async () => {
-      const { ceremonyId, options } = await authApi.passkeyLoginOptions();
-      completeLogin(await authApi.passkeyLogin(ceremonyId, await startAuthentication({ optionsJSON: options })));
+      try {
+        const { ceremonyId, options } = await authApi.passkeyLoginOptions();
+        completeLogin(await authApi.passkeyLogin(ceremonyId, await startAuthentication({ optionsJSON: options })));
+      } finally {
+        setAutofillRound((round) => round + 1);
+      }
     });
 
   if (tokenMode) return <TokenLogin onBack={() => setTokenMode(false)} />;
@@ -162,7 +206,7 @@ function LoginScreen() {
       <Button type="submit" disabled={!email.trim() || !password || busy}>
         {busy && <Loader2 className="size-3.5 animate-spin" />} {t("Anmelden")}
       </Button>
-      {authClient === "browser" && passkeysSupported() && (
+      {offersPasskeys && (
         <Button type="button" variant="secondary" disabled={busy} onClick={() => void signInWithPasskey()}>
           <Fingerprint className="size-4" /> {t("Mit Passkey anmelden")}
         </Button>

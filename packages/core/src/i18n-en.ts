@@ -1,5 +1,9 @@
 /** English texts of the Core, keyed by the German source text. */
 export const englishTexts: Record<string, string> = {
+  "Codex gibt es für diese Plattform nicht als Download": "Codex is not available as a download for this platform",
+  "{0} fehlt im Paket": "{0} is missing from the package",
+  "{0} startet nicht – Download verworfen": "{0} does not start – download discarded",
+  "{0} kann nicht von Harnold aktualisiert werden": "{0} cannot be updated by Harnold",
   "Server-Adresse fehlt": "Server address missing",
   "Kein Archiv übertragen": "No archive received",
   "Ungültiges Archiv": "Invalid archive",

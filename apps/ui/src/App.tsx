@@ -23,7 +23,7 @@ import { DesignSystemsScreen } from "@/screens/design-systems-screen";
 import { EnvironmentsScreen } from "@/screens/environments-screen";
 import { TodayScreen } from "@/screens/today-screen";
 import { AgentOnboarding } from "@/components/agent-connection";
-import { modelsForBackend, setActiveModels } from "@/components/model-select";
+import { modelsForBackend, setActiveModels, setClaudeModels } from "@/components/model-select";
 import { setAgentBackendsView } from "@/lib/agent-backends";
 import { setAgentModelSources } from "@/lib/model-sources";
 import { TasksScreen } from "@/screens/tasks-screen";
@@ -415,11 +415,12 @@ export function App() {
 
   // The model pickers list the models of the active provider.
   useEffect(() => {
+    setClaudeModels(claudeStatus?.models ?? []);
     setActiveModels(modelsForBackend(agentBackends?.activeId, providers, codexStatus));
     setAgentBackendsView(agentBackends);
     // Pickers that let a unit choose its own program need the sources too, not just the active list.
     setAgentModelSources({ providers, codex: codexStatus });
-  }, [providers, agentBackends, codexStatus]);
+  }, [providers, agentBackends, codexStatus, claudeStatus]);
 
   /**
    * Model a turn uses when neither the unit nor the team member picks one: the role's default (chat or background),

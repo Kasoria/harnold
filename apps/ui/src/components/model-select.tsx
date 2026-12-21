@@ -8,12 +8,16 @@ import { t } from "@/lib/i18n";
 
 export type ModelOption = { value: string; label: string };
 
-const claudeModels: ModelOption[] = [
-  { value: "claude-fable-5-2", label: t("Fable 5.2") },
-  { value: "claude-opus-5-5", label: t("Opus 5.5") },
-  { value: "claude-sonnet-5-5", label: t("Sonnet 5.5") },
-  { value: "claude-haiku-5-5", label: t("Haiku 5.5") },
+/** Claude models of the account – the Core asks Claude Code / the API; this list only bridges the first load. */
+let claudeModels: ModelOption[] = [
+  { value: "claude-fable-5-2", label: "Fable 5.2" },
+  { value: "claude-opus-5-5", label: "Opus 5.5" },
+  { value: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+  { value: "claude-haiku-5-5", label: "Haiku 5.5" },
 ];
+export function setClaudeModels(models: ModelOption[]): void {
+  if (models.length) claudeModels = models;
+}
 
 /** Models of a custom provider (ids as labels), or the Claude models when none is given. */
 export const modelsForProvider = (provider?: Pick<CustomProvider, "models"> | null): ModelOption[] =>

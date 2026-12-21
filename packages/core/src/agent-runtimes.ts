@@ -35,8 +35,15 @@ export type AgentRuntimeStatus = {
   updateHint: string;
   /** Harnold can fetch this program itself (otherwise: install it yourself). */
   downloadable: boolean;
-  download: { running: boolean; receivedBytes: number; totalBytes: number; error?: string };
+  /** Newest published version (npm), when Harnold can update the program itself. */
+  latestVersion?: string;
+  /** A newer version than the one in use is published and Harnold can install it with one click. */
+  updateAvailable: boolean;
+  download: { running: boolean; receivedBytes: number; totalBytes: number; error?: string; targetVersion?: string };
 };
+
+/** One npm package holding the program: what to unpack and where the executable sits in it. */
+type RuntimePackage = { packageName: string; version: string; extractPath: string; executableInArchive: string };
 
 type RuntimeDefinition = {
   name: string;
@@ -47,7 +54,9 @@ type RuntimeDefinition = {
   recommendedVersion: () => string;
   bundledExecutable: () => string | null;
   /** npm package that holds the exact matching binary for this platform; null = not downloadable by Harnold. */
-  downloadPackage: (() => { packageName: string; version: string; pathInArchive: string }) | null;
+  downloadPackage: (() => RuntimePackage) | null;
+  /** Newest published package for this platform (one-click update); null = not updatable by Harnold. */
+  latestPackage: (() => Promise<RuntimePackage & { programVersion: string }>) | null;
   installHint: string;
   installUrl: string;
   updateHint: string;
@@ -62,6 +71,40 @@ const executableSuffix = isWindows ? ".exe" : "";
 function claudePlatformPackage(): string {
   const isMusl = process.platform === "linux" && !(process.report?.getReport() as { header?: { glibcVersionRuntime?: string } })?.header?.glibcVersionRuntime;
   return `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}${isMusl ? "-musl" : ""}`;
+}
+
+const npmMetadata = async <Metadata>(packageName: string, versionOrTag: string): Promise<Metadata> => {
+  const metadataResponse = await fetch(`https://registry.npmjs.org/${packageName.replace("/", "%2f")}/${versionOrTag}`, { signal: AbortSignal.timeout(15_000) });
+  if (!metadataResponse.ok) throw new Error(t("Paketinfo nicht abrufbar ({0})", metadataResponse.status));
+  return (await metadataResponse.json()) as Metadata;
+};
+
+/** Codex ships one npm build per platform (dist-tag "linux-x64" etc.) with its binary under vendor/<target triple>/. */
+function codexTargetTriple(): string | null {
+  const triples: Record<string, string> = {
+    "linux-x64": "x86_64-unknown-linux-musl",
+    "linux-arm64": "aarch64-unknown-linux-musl",
+    "darwin-x64": "x86_64-apple-darwin",
+    "darwin-arm64": "aarch64-apple-darwin",
+    "win32-x64": "x86_64-pc-windows-msvc",
+    "win32-arm64": "aarch64-pc-windows-msvc",
+  };
+  return triples[`${process.platform}-${process.arch}`] ?? null;
+}
+
+/** Codex installed with Harnold's own dependencies (@openai/codex-sdk → @openai/codex → platform build). */
+function bundledCodexExecutable(): string | null {
+  const targetTriple = codexTargetTriple();
+  if (!targetTriple) return null;
+  try {
+    const sdkRequire = createRequire(fileURLToPath(import.meta.resolve("@openai/codex-sdk")));
+    const codexRequire = createRequire(sdkRequire.resolve("@openai/codex/package.json"));
+    const platformPackageDirectory = path.dirname(codexRequire.resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`));
+    const executablePath = path.join(platformPackageDirectory, "vendor", targetTriple, "bin", `codex${executableSuffix}`);
+    return fs.existsSync(executablePath) ? executablePath : null;
+  } catch {
+    return null;
+  }
 }
 
 const runtimeDefinitions: Record<AgentRuntimeId, RuntimeDefinition> = {
@@ -82,7 +125,12 @@ const runtimeDefinitions: Record<AgentRuntimeId, RuntimeDefinition> = {
         return null;
       }
     },
-    downloadPackage: () => ({ packageName: claudePlatformPackage(), version: claudeSdkPackage().version, pathInArchive: `package/claude${executableSuffix}` }),
+    downloadPackage: () => ({ packageName: claudePlatformPackage(), version: claudeSdkPackage().version, extractPath: `package/claude${executableSuffix}`, executableInArchive: `package/claude${executableSuffix}` }),
+    // The SDK's platform package carries the matching Claude Code build; the SDK package names its version.
+    latestPackage: async () => {
+      const latestSdk = await npmMetadata<{ version: string; claudeCodeVersion: string }>("@anthropic-ai/claude-agent-sdk", "latest");
+      return { packageName: claudePlatformPackage(), version: latestSdk.version, programVersion: latestSdk.claudeCodeVersion, extractPath: `package/claude${executableSuffix}`, executableInArchive: `package/claude${executableSuffix}` };
+    },
     installHint: isWindows ? "irm https://claude.ai/install.ps1 | iex" : "curl -fsSL https://claude.ai/install.sh | bash",
     installUrl: "https://docs.claude.com/en/docs/claude-code/setup",
     updateHint: "claude update",
@@ -93,8 +141,21 @@ const runtimeDefinitions: Record<AgentRuntimeId, RuntimeDefinition> = {
     pathVariable: "HARNOLD_CODEX_PATH",
     minimumVersion: "0.100.0",
     recommendedVersion: () => codexSdkVersion(),
-    bundledExecutable: () => null,
+    bundledExecutable: bundledCodexExecutable,
     downloadPackage: null,
+    latestPackage: async () => {
+      const targetTriple = codexTargetTriple();
+      if (!targetTriple) throw new Error(t("Codex gibt es für diese Plattform nicht als Download"));
+      const platformBuild = await npmMetadata<{ version: string }>("@openai/codex", `${process.platform}-${process.arch}`);
+      return {
+        packageName: "@openai/codex",
+        version: platformBuild.version,
+        programVersion: platformBuild.version.replace(/-(linux|darwin|win32)-.*$/, ""),
+        // The binary needs its neighbours (rg, sandbox helpers) – unpack the whole vendor folder.
+        extractPath: "package/vendor",
+        executableInArchive: `package/vendor/${targetTriple}/bin/codex${executableSuffix}`,
+      };
+    },
     installHint: "npm install -g @openai/codex",
     installUrl: "https://developers.openai.com/codex/cli",
     updateHint: "npm install -g @openai/codex@latest",
@@ -121,12 +182,25 @@ const readVersion = (executablePath: string) =>
 
 const downloadsDirectory = (runtimeId: AgentRuntimeId) => path.join(config.dataDirectory, "runtimes", runtimeId);
 
-function downloadedExecutable(runtimeId: AgentRuntimeId): string | null {
+/** Each download lives in runtimes/<id>/<version>/; runtime.json names the executable inside (older downloads: next to it). */
+const runtimeManifestName = "runtime.json";
+
+function downloadedExecutables(runtimeId: AgentRuntimeId): string[] {
   const definition = runtimeDefinitions[runtimeId];
-  if (!definition.downloadPackage) return null;
-  const versionDirectory = path.join(downloadsDirectory(runtimeId), definition.downloadPackage().version);
-  const executablePath = path.join(versionDirectory, `${definition.executableName}${executableSuffix}`);
-  return fs.existsSync(executablePath) ? executablePath : null;
+  const runtimeDirectory = downloadsDirectory(runtimeId);
+  if (!fs.existsSync(runtimeDirectory)) return [];
+  return fs.readdirSync(runtimeDirectory).flatMap((entryName) => {
+    if (entryName.startsWith(".")) return [];
+    const versionDirectory = path.join(runtimeDirectory, entryName);
+    let executablePath = path.join(versionDirectory, `${definition.executableName}${executableSuffix}`);
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(versionDirectory, runtimeManifestName), "utf8")) as { executable: string };
+      executablePath = path.join(versionDirectory, manifest.executable);
+    } catch {
+      /* older download without manifest */
+    }
+    return fs.existsSync(executablePath) ? [executablePath] : [];
+  });
 }
 
 /** Windows: npm installs Codex as codex.cmd (not startable without a shell); the real codex.exe sits in the package. */
@@ -170,9 +244,18 @@ async function detect(runtimeId: AgentRuntimeId): Promise<DetectedRuntime> {
   const configuredPath = process.env[definition.pathVariable];
   if (configuredPath) return { found: fs.existsSync(configuredPath), source: "configured", executablePath: configuredPath, version: await readVersion(configuredPath) };
 
-  for (const [source, executablePath] of [["bundled", definition.bundledExecutable()], ["downloaded", downloadedExecutable(runtimeId)]] as const) {
-    if (executablePath) return { found: true, source, executablePath, version: await readVersion(executablePath) };
+  // Harnold's own copies: the newest wins, so a one-click update beats the copy that came with the installation.
+  const ownCandidates: { source: AgentRuntimeSource; executablePath: string }[] = [
+    ...downloadedExecutables(runtimeId).map((executablePath) => ({ source: "downloaded" as const, executablePath })),
+    ...[definition.bundledExecutable()].flatMap((executablePath) => (executablePath ? [{ source: "bundled" as const, executablePath }] : [])),
+  ];
+  let newestOwn: DetectedRuntime | null = null;
+  for (const candidate of ownCandidates) {
+    const version = await readVersion(candidate.executablePath);
+    if (!version || compareVersions(version, definition.minimumVersion) < 0) continue;
+    if (!newestOwn?.version || compareVersions(version, newestOwn.version) > 0) newestOwn = { found: true, source: candidate.source, executablePath: candidate.executablePath, version };
   }
+  if (newestOwn) return newestOwn;
 
   let tooOldPath: string | undefined;
   for (const candidatePath of systemCandidates(definition.executableName)) {
@@ -194,13 +277,10 @@ function announceChange(): void {
   eventHub.publish({ type: "claude_auth_changed" });
 }
 
-async function downloadRuntime(runtimeId: AgentRuntimeId, downloadState: DownloadState): Promise<void> {
+async function downloadRuntime(runtimeId: AgentRuntimeId, runtimePackage: RuntimePackage, downloadState: DownloadState): Promise<void> {
   const definition = runtimeDefinitions[runtimeId];
-  if (!definition.downloadPackage) throw new Error(t("{0} kann nicht von Harnold geladen werden", definition.name));
-  const { packageName, version, pathInArchive } = definition.downloadPackage();
-  const metadataResponse = await fetch(`https://registry.npmjs.org/${packageName.replace("/", "%2f")}/${version}`);
-  if (!metadataResponse.ok) throw new Error(t("Paketinfo nicht abrufbar ({0})", metadataResponse.status));
-  const { dist } = (await metadataResponse.json()) as { dist: { tarball: string; integrity: string } };
+  const { packageName, version, extractPath, executableInArchive } = runtimePackage;
+  const { dist } = await npmMetadata<{ dist: { tarball: string; integrity: string } }>(packageName, version);
   const [hashAlgorithm, expectedHash] = dist.integrity.split("-", 2) as [string, string];
 
   const archiveResponse = await fetch(dist.tarball);
@@ -231,21 +311,74 @@ async function downloadRuntime(runtimeId: AgentRuntimeId, downloadState: Downloa
     if (archiveHash.digest("base64") !== expectedHash) throw new Error(t("Prüfsumme stimmt nicht – Download verworfen"));
 
     await new Promise<void>((resolve, reject) =>
-      execFile(tarExecutable(), ["-xzf", archivePath, "-C", workDirectory, pathInArchive], (extractError) => (extractError ? reject(extractError) : resolve())),
+      execFile(tarExecutable(), ["-xzf", archivePath, "-C", workDirectory, extractPath], (extractError) => (extractError ? reject(extractError) : resolve())),
     );
+    const extractedExecutable = path.join(workDirectory, executableInArchive);
+    if (!fs.existsSync(extractedExecutable)) throw new Error(t("{0} fehlt im Paket", definition.name));
+    fs.chmodSync(extractedExecutable, 0o755);
+    // Only keep what works: a broken build never replaces the running one.
+    if (!(await readVersion(extractedExecutable))) throw new Error(t("{0} startet nicht – Download verworfen", definition.name));
+
     const versionDirectory = path.join(runtimeDirectory, version);
     fs.rmSync(versionDirectory, { recursive: true, force: true });
     fs.mkdirSync(versionDirectory, { recursive: true });
-    const executablePath = path.join(versionDirectory, `${definition.executableName}${executableSuffix}`);
-    fs.renameSync(path.join(workDirectory, pathInArchive), executablePath);
-    fs.chmodSync(executablePath, 0o755);
-    // Older downloads are no longer used.
+    const extractedName = path.basename(extractPath);
+    fs.renameSync(path.join(workDirectory, extractPath), path.join(versionDirectory, extractedName));
+    const executableInVersion = path.join(extractedName, path.relative(path.join(workDirectory, extractPath), extractedExecutable));
+    fs.writeFileSync(path.join(versionDirectory, runtimeManifestName), JSON.stringify({ executable: executableInVersion || extractedName }));
+    // Older downloads are no longer used (running processes keep their open file; on Windows it may still be locked).
     for (const entryName of fs.readdirSync(runtimeDirectory)) {
-      if (entryName !== version && !entryName.startsWith(".")) fs.rmSync(path.join(runtimeDirectory, entryName), { recursive: true, force: true });
+      if (entryName !== version && !entryName.startsWith(".")) {
+        try {
+          fs.rmSync(path.join(runtimeDirectory, entryName), { recursive: true, force: true });
+        } catch {
+          /* removed on the next update */
+        }
+      }
     }
   } finally {
     fs.rmSync(workDirectory, { recursive: true, force: true });
   }
+}
+
+/** Newest published version per program, asked at most once an hour. */
+const latestCache = new Map<AgentRuntimeId, { checkedAt: number; latest: Promise<(RuntimePackage & { programVersion: string }) | null> }>();
+const latestCacheMs = 60 * 60 * 1000;
+
+function latestPackageOf(runtimeId: AgentRuntimeId, forceRefresh = false): Promise<(RuntimePackage & { programVersion: string }) | null> {
+  const definition = runtimeDefinitions[runtimeId];
+  if (!definition.latestPackage) return Promise.resolve(null);
+  const cached = latestCache.get(runtimeId);
+  if (!forceRefresh && cached && Date.now() - cached.checkedAt < latestCacheMs) return cached.latest;
+  const latest = definition.latestPackage().catch(() => null);
+  latestCache.set(runtimeId, { checkedAt: Date.now(), latest });
+  return latest;
+}
+
+const installedListeners = new Set<(runtimeId: AgentRuntimeId) => void>();
+
+function startDownload(runtimeId: AgentRuntimeId, resolvePackage: () => Promise<RuntimePackage>): void {
+  if (downloadStates.get(runtimeId)?.running) return;
+  const downloadState: DownloadState = { running: true, receivedBytes: 0, totalBytes: 0 };
+  downloadStates.set(runtimeId, downloadState);
+  announceChange();
+  resolvePackage()
+    .then((runtimePackage) => {
+      downloadState.targetVersion = runtimePackage.version;
+      return downloadRuntime(runtimeId, runtimePackage, downloadState);
+    })
+    .then(() => {
+      detectedRuntimes.delete(runtimeId);
+      installedListeners.forEach((listener) => listener(runtimeId));
+    })
+    .catch((downloadError: unknown) => {
+      downloadState.error = downloadError instanceof Error ? downloadError.message : String(downloadError);
+    })
+    .finally(() => {
+      downloadState.running = false;
+      detectedRuntimes.delete(runtimeId);
+      announceChange();
+    });
 }
 
 export const agentRuntimes = {
@@ -254,6 +387,11 @@ export const agentRuntimes = {
     if (forceRefresh || !detectedRuntimes.has(runtimeId)) detectedRuntimes.set(runtimeId, detect(runtimeId));
     const detected = await detectedRuntimes.get(runtimeId)!;
     const recommendedVersion = definition.recommendedVersion();
+    // Never let a slow registry hold up the status: use what is known within a moment.
+    const latest = await Promise.race([latestPackageOf(runtimeId, forceRefresh), new Promise<null>((resolve) => setTimeout(() => resolve(null), forceRefresh ? 8_000 : 1_500))]);
+    const latestVersion = latest?.programVersion;
+    // Only copies Harnold manages can be replaced; a fixed path (env) stays as configured.
+    const updateAvailable = Boolean(detected.source !== "configured" && latestVersion && (!detected.version || compareVersions(latestVersion, detected.version) > 0));
     return {
       id: runtimeId,
       name: definition.name,
@@ -263,7 +401,9 @@ export const agentRuntimes = {
       installHint: definition.installHint,
       installUrl: definition.installUrl,
       updateHint: definition.updateHint,
-      downloadable: Boolean(definition.downloadPackage),
+      downloadable: Boolean(definition.downloadPackage || definition.latestPackage),
+      latestVersion,
+      updateAvailable,
       download: downloadStates.get(runtimeId) ?? { running: false, receivedBytes: 0, totalBytes: 0 },
     };
   },
@@ -274,20 +414,30 @@ export const agentRuntimes = {
     return runtimeStatus.found ? (runtimeStatus.executablePath ?? null) : null;
   },
 
-  /** Starts the download in the background; progress comes via status. */
+  /** Starts the download of the version this Harnold is built against; progress comes via status. */
   download(runtimeId: AgentRuntimeId): void {
-    if (downloadStates.get(runtimeId)?.running) return;
-    const downloadState: DownloadState = { running: true, receivedBytes: 0, totalBytes: 0 };
-    downloadStates.set(runtimeId, downloadState);
-    announceChange();
-    downloadRuntime(runtimeId, downloadState)
-      .catch((downloadError: unknown) => {
-        downloadState.error = downloadError instanceof Error ? downloadError.message : String(downloadError);
-      })
-      .finally(() => {
-        downloadState.running = false;
-        detectedRuntimes.delete(runtimeId);
-        announceChange();
-      });
+    const definition = runtimeDefinitions[runtimeId];
+    startDownload(runtimeId, async () => {
+      if (definition.downloadPackage) return definition.downloadPackage();
+      // No pinned build (Codex): the newest one.
+      const latest = await latestPackageOf(runtimeId, true);
+      if (!latest) throw new Error(t("{0} kann nicht von Harnold geladen werden", definition.name));
+      return latest;
+    });
+  },
+
+  /** Called after a new copy was installed (e.g. to ask the new Claude Code for its models). */
+  onInstalled(listener: (runtimeId: AgentRuntimeId) => void): void {
+    installedListeners.add(listener);
+  },
+
+  /** One-click update: fetches the newest published version; new conversations use it, running ones finish on the old. */
+  update(runtimeId: AgentRuntimeId): void {
+    const definition = runtimeDefinitions[runtimeId];
+    startDownload(runtimeId, async () => {
+      const latest = await latestPackageOf(runtimeId, true);
+      if (!latest) throw new Error(t("{0} kann nicht von Harnold aktualisiert werden", definition.name));
+      return latest;
+    });
   },
 };

@@ -1,5 +1,9 @@
 /** English UI texts, keyed by the German source text. Missing keys fall back to German. */
 export const englishTexts: Record<string, string> = {
+  "Modellliste aktualisieren": "Refresh model list",
+  "aktuell": "up to date",
+  "Update fehlgeschlagen:": "Update failed:",
+  "Laufende Unterhaltungen arbeiten mit der alten Version weiter, neue nutzen die neue.": "Running conversations keep the old version, new ones use the new one.",
   "Dieser Server ist geschützt. Gib das Zugriffs-Token ein.": "This server is protected. Enter the access token.",
   "Zugriffs-Token": "Access token",
   "Token ungültig.": "Invalid token.",

@@ -283,6 +283,10 @@ export const api = {
   readClaudeStatus: (refresh = false, environmentId?: string) =>
     request<ClaudeAuthStatus>("GET", `/api/claude/status?${new URLSearchParams({ ...(refresh ? { refresh: "1" } : {}), ...(environmentId ? { environmentId } : {}) })}`),
   downloadRuntime: (runtimeId: AgentRuntimeStatus["id"]) => request<{ ok: true }>("POST", `/api/runtimes/${runtimeId}/download`),
+  /** One click: newest published version of the agent program. */
+  updateRuntime: (runtimeId: AgentRuntimeStatus["id"]) => request<{ ok: true }>("POST", `/api/runtimes/${runtimeId}/update`),
+  /** Asks Claude Code / the Anthropic API again which models the account can use. */
+  refreshClaudeModels: () => request<ClaudeAuthStatus["models"]>("POST", "/api/claude/models/refresh"),
   readAgentBackends: (refresh = false) => request<AgentBackendsView>("GET", `/api/agent-backends${refresh ? "?refresh=1" : ""}`),
   setActiveBackend: (backendId: AgentBackendId) => request<AgentBackendsView>("PUT", "/api/agent-backends-active", { backendId }),
   readCodexStatus: (refresh = false) => request<CodexStatus>("GET", `/api/codex/status${refresh ? "?refresh=1" : ""}`),

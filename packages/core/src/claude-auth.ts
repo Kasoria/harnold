@@ -13,6 +13,7 @@ import { codexSettings } from "./codex-auth.ts";
 import { nativeSettings } from "./backends/native/settings.ts";
 import { t } from "./i18n.ts";
 import { linkPath } from "./platform.ts";
+import { claudeModels, type ClaudeModelOption } from "./claude-models.ts";
 
 /**
  * How the agent talks to Claude:
@@ -40,6 +41,8 @@ export type ClaudeAuthStatus = {
   providerId: string;
   /** The Claude Code program on this machine (needed for both modes). */
   runtime: AgentRuntimeStatus;
+  /** Models the Claude account can use (reported by Claude Code / the API, else a built-in fallback). */
+  models: ClaudeModelOption[];
 };
 
 export const claudeSettingsSchema = z.object({
@@ -163,6 +166,7 @@ function finishLogin(profile: ClaudeProfile): void {
   pendingLogins.delete(profile.key);
   cachedAccounts.delete(profile.key);
   eventHub.publish({ type: "claude_auth_changed" });
+  if (profile.key === defaultClaudeProfile.key) void claudeAuth.refreshModels().catch(() => undefined);
 }
 
 export const claudeAuth = {
@@ -176,13 +180,14 @@ export const claudeAuth = {
     const { account, cliError } = runtime.found ? await readAccount(profile, forceRefresh) : { account: null, cliError: undefined };
     const customProvider = isDefault ? providerStore.active() : undefined;
     const credentialsReady = customProvider ? customProvider.ready : mode === "apiKey" ? apiKeySet || environmentApiKey : Boolean(account?.loggedIn);
-    return { mode, apiKeySet, environmentApiKey, account, cliError, loginPending: pendingLogins.has(profile.key), ready: runtime.found && credentialsReady, providerId: customProvider?.id ?? "claude", runtime };
+    return { mode, apiKeySet, environmentApiKey, account, cliError, loginPending: pendingLogins.has(profile.key), ready: runtime.found && credentialsReady, providerId: customProvider?.id ?? "claude", runtime, models: claudeModels.list() };
   },
 
   async save(input: z.infer<typeof claudeSettingsSchema>): Promise<ClaudeAuthStatus> {
     settingsStore.write(modeKey, input.mode);
     if (input.apiKey !== undefined) settingsStore.writeSecrets(secretsKey, input.apiKey.trim() ? { apiKey: input.apiKey.trim() } : {});
     eventHub.publish({ type: "claude_auth_changed" });
+    void claudeAuth.refreshModels().catch(() => undefined);
     return claudeAuth.status();
   },
 
@@ -193,6 +198,17 @@ export const claudeAuth = {
     if (readMode() === "subscription") return environmentWithoutApiKey();
     const storedApiKey = readApiKey();
     return storedApiKey ? { ...process.env, ANTHROPIC_API_KEY: storedApiKey } : { ...process.env };
+  },
+
+  /** API key in use for Claude (API-key mode only) – lets the model list include releases Claude Code doesn't know yet. */
+  apiKeyInUse(): string {
+    if (providerStore.active() || readMode() !== "apiKey") return "";
+    return readApiKey() || process.env.ANTHROPIC_API_KEY || "";
+  },
+
+  /** Asks Claude Code / the API again which models are available. */
+  refreshModels(): Promise<ClaudeModelOption[]> {
+    return claudeModels.refresh({ executablePath: claudeExecutable, environment: () => claudeAuth.agentEnvironment(), apiKey: () => claudeAuth.apiKeyInUse() });
   },
 
   /** Starts `claude auth login` and returns the sign-in URL. The page then shows a code for `submitLoginCode`. */

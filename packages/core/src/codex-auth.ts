@@ -48,7 +48,7 @@ const runCodex = (executablePath: string, args: string[], env: NodeJS.ProcessEnv
     );
   });
 
-type PendingLogin = { child: ChildProcessWithoutNullStreams; output: string };
+type PendingLogin = { child: ChildProcessWithoutNullStreams; output: string; url: string | null };
 let pendingLogin: PendingLogin | null = null;
 
 export async function codexExecutable(): Promise<string> {
@@ -94,7 +94,7 @@ export const codexAuth = {
   async startLogin(): Promise<{ url: string }> {
     pendingLogin?.child.kill();
     const child = spawn(await codexExecutable(), ["login"], { env: { ...codexAuth.agentEnvironment(), BROWSER: "true" } });
-    const loginState: PendingLogin = { child, output: "" };
+    const loginState: PendingLogin = { child, output: "", url: null };
     pendingLogin = loginState;
     child.on("exit", () => {
       if (pendingLogin === loginState) pendingLogin = null;
@@ -107,6 +107,7 @@ export const codexAuth = {
         const urlMatch = loginState.output.match(/https:\/\/\S+/);
         if (urlMatch) {
           clearTimeout(timeout);
+          loginState.url = urlMatch[0];
           resolve({ url: urlMatch[0] });
         }
       };
@@ -117,6 +118,38 @@ export const codexAuth = {
         reject(spawnError);
       });
     });
+  },
+
+  /**
+   * Core on another machine than the browser: the sign-in ends on the browser's own localhost, where no codex listens.
+   * The user pastes that address and Harnold hands it to the waiting program. Only its query is used, never its host.
+   */
+  async submitLoginCallback(callbackUrl: string): Promise<CodexAuthStatus> {
+    const loginState = pendingLogin;
+    if (!loginState?.url) throw new Error(t("Keine Anmeldung aktiv – bitte neu starten"));
+    const pastedUrl = URL.canParse(callbackUrl.trim()) ? new URL(callbackUrl.trim()) : null;
+    if (!pastedUrl?.searchParams.get("code")) throw new Error(t("Das ist nicht die Adresse nach der Anmeldung – sie beginnt mit http://127.0.0.1:1455/auth/callback?code="));
+    const loginParameters = new URL(loginState.url).searchParams;
+    if (pastedUrl.searchParams.get("state") !== loginParameters.get("state")) throw new Error(t("Die Adresse gehört zu einer älteren Anmeldung – bitte neu anmelden"));
+
+    const redirectUrl = new URL(loginParameters.get("redirect_uri") ?? "http://localhost:1455/auth/callback");
+    // The program listens on IPv4 only; "localhost" may resolve to ::1.
+    const localCallback = new URL(`http://127.0.0.1:${redirectUrl.port || "1455"}${redirectUrl.pathname}`);
+    localCallback.search = pastedUrl.search;
+    const callbackResponse = await fetch(localCallback, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
+    const successLocation = callbackResponse.headers.get("location");
+    if (successLocation) {
+      // The program only exits once its success page was opened.
+      const successUrl = new URL(successLocation, localCallback);
+      if (successUrl.port === localCallback.port) {
+        successUrl.hostname = "127.0.0.1";
+        await fetch(successUrl, { redirect: "manual", signal: AbortSignal.timeout(5_000) }).catch(() => undefined);
+      }
+    }
+    const currentStatus = await codexAuth.status(true);
+    if (!currentStatus.loggedIn) throw new Error(t("Anmeldung bei Codex fehlgeschlagen – bitte neu anmelden"));
+    eventHub.publish({ type: "claude_auth_changed" });
+    return currentStatus;
   },
 
   cancelLogin(): void {

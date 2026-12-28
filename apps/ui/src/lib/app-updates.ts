@@ -68,25 +68,37 @@ export const useCanInstallOnServer = (): boolean => {
   return canInstall;
 };
 
-const serverIsReachable = (): Promise<boolean> =>
-  fetch(`${coreBaseUrl}/api/auth/check`, { headers: accessToken ? { authorization: `Bearer ${accessToken}` } : {} })
-    .then((response) => response.ok)
-    .catch(() => false);
+/** null = not reachable. `instanceId` changes with every start of the server process (undefined: signed out). */
+type ServerState = { instanceId?: string } | null;
+
+/** The timeout matters: a request caught by the restart may otherwise hang and block the waiting loop. */
+const readServerState = (): Promise<ServerState> =>
+  fetch(`${coreBaseUrl}/api/auth/check?at=${Date.now()}`, {
+    cache: "no-store",
+    headers: accessToken ? { authorization: `Bearer ${accessToken}` } : {},
+    signal: AbortSignal.timeout(5000),
+  })
+    .then(async (response): Promise<ServerState> => {
+      if (response.status === 401) return {}; // back up, but signed out: the login gate shows after the reload
+      return response.ok ? ((await response.json()) as { instanceId?: string }) : null;
+    })
+    .catch(() => null);
 
 /** Desktop: downloads, installs and restarts the app. Docker server: asks the update service, waits for the restart and reloads. Resolves only on error (rejects). */
 export async function installUpdate(): Promise<void> {
   const internals = tauriInternals();
   if (internals) return void (await internals.invoke("install_update"));
+  const instanceIdBefore = (await readServerState())?.instanceId;
   const response = await fetch(`${coreBaseUrl}/api/update-install`, { method: "POST", headers: accessToken ? { authorization: `Bearer ${accessToken}` } : {} });
   if (!response.ok) throw new Error(((await response.json().catch(() => null)) as { error?: string } | null)?.error ?? `HTTP ${response.status}`);
-  // The container goes down while the update service swaps the image, then comes back with the new version.
+  // The update service swaps the container. That can be quicker than our polling, so a new instance counts as well as a seen outage.
   const deadline = Date.now() + 10 * 60 * 1000;
   let wentDown = false;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    const reachable = await serverIsReachable();
-    if (!reachable) wentDown = true;
-    else if (wentDown) return void location.reload();
+    const serverState = await readServerState();
+    if (!serverState) wentDown = true;
+    else if (wentDown || (instanceIdBefore && serverState.instanceId && serverState.instanceId !== instanceIdBefore)) return void location.reload();
   }
   throw new Error("Das Update dauert ungewöhnlich lange. Prüfe den Server.");
 }

@@ -174,8 +174,10 @@ const actingUserIdOf = (context: Context<AuthEnv>): string | null => {
 /** The creator of a new resource manages it. */
 const claimOwnership = (context: Context<AuthEnv>, resourceType: ResourceType, resourceId: string) => ownerStore.set(resourceType, resourceId, actingUserIdOf(context));
 
-/** Kept for older desktop apps: passes the auth middleware only when signed in (or no login required). */
-app.get("/api/auth/check", (context) => context.json({ ok: true, tokenRequired: Boolean(config.accessToken) }));
+/** New with every start: lets the UI notice a finished server update even when it missed the short outage. */
+const serverInstanceId = crypto.randomUUID();
+/** Passes the auth middleware only when signed in (or no login required). Used by older desktop apps and while updating. */
+app.get("/api/auth/check", (context) => context.json({ ok: true, tokenRequired: Boolean(config.accessToken), instanceId: serverInstanceId }));
 registerAuthRoutes(app);
 registerRightsRoutes(app);
 
@@ -1442,6 +1444,11 @@ app.put("/api/codex/settings", async (context) => {
   return context.json(await codexView());
 });
 app.post("/api/codex/login", async (context) => context.json(await codexAuth.startLogin()));
+app.post("/api/codex/login/callback", async (context) => {
+  const { callbackUrl } = z.object({ callbackUrl: z.string().trim().min(1) }).parse(await context.req.json());
+  await codexAuth.submitLoginCallback(callbackUrl);
+  return context.json(await codexView());
+});
 app.post("/api/codex/login/cancel", (context) => {
   codexAuth.cancelLogin();
   return context.json({ ok: true });
@@ -1848,7 +1855,9 @@ if (fs.existsSync(uiDistDirectory)) {
       ? requestedPath
       : path.join(uiDistDirectory, "index.html");
     const contentType = mimeTypesByExtension[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
-    return context.body(fs.readFileSync(filePath), 200, { "content-type": contentType });
+    // index.html names the hashed assets of this version: always revalidate it, or a reload after an update shows the old UI.
+    const cacheHeaders: Record<string, string> = path.extname(filePath) === ".html" ? { "cache-control": "no-cache" } : {};
+    return context.body(fs.readFileSync(filePath), 200, { "content-type": contentType, ...cacheHeaders });
   });
 }
 

@@ -292,6 +292,7 @@ export const api = {
   readCodexStatus: (refresh = false) => request<CodexStatus>("GET", `/api/codex/status${refresh ? "?refresh=1" : ""}`),
   saveCodexSettings: (settings: { mode: CodexAuthMode; apiKey?: string; models?: string[] }) => request<CodexStatus>("PUT", "/api/codex/settings", settings),
   startCodexLogin: () => request<{ url: string }>("POST", "/api/codex/login"),
+  submitCodexLoginCallback: (callbackUrl: string) => request<CodexStatus>("POST", "/api/codex/login/callback", { callbackUrl }),
   cancelCodexLogin: () => request<{ ok: true }>("POST", "/api/codex/login/cancel"),
   logoutCodex: () => request<CodexStatus>("POST", "/api/codex/logout"),
   readProviders: () => request<ProvidersView>("GET", "/api/providers"),

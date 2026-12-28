@@ -11,6 +11,8 @@ export const englishTexts: Record<string, string> = {
   "ChatGPT-Konto": "ChatGPT account",
   "Mit ChatGPT anmelden": "Sign in with ChatGPT",
   "Nach der Anmeldung im Browser kommt Harnold von selbst weiter.": "After signing in in the browser, Harnold continues on its own.",
+  "Zeigt der Browser stattdessen „Seite nicht erreichbar“ (Harnold läuft auf einem Server)? Dann die Adresse aus der Adresszeile hier einfügen:":
+    "Does the browser show “site can’t be reached” instead (Harnold runs on a server)? Then paste the address from the address bar here:",
   "API-Key aus der Umgebung aktiv": "API key from the environment is active",
   "Weitere Modelle": "More models",
   "Modell-IDs, eine pro Zeile. „Codex-Standard“ ist immer dabei.": "Model IDs, one per line. “Codex default” is always included.",

@@ -11,7 +11,7 @@ import { AgentRuntimeSection } from "@/components/claude-connection";
 import { NativeProviders, ProviderConnection } from "@/components/provider-connection";
 import { HarnoldSymbol } from "@/components/harnold-logo";
 import { ModelSelect, modelsForBackend } from "@/components/model-select";
-import { cn } from "@/lib/utils";
+import { cn, isActionEnter } from "@/lib/utils";
 import { t } from "@/lib/i18n";
 import { SavedCheck, useSavedFlash } from "@/components/save-feedback";
 
@@ -34,9 +34,16 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
   const { codex, onChange, onError } = props;
   const [busy, setBusy] = useState(false);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
+  const [callbackUrl, setCallbackUrl] = useState("");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [modelText, setModelText] = useState<string | null>(null);
   const { saved, flashSaved } = useSavedFlash();
+  const loggedIn = codex?.loggedIn ?? false;
+  useEffect(() => {
+    if (!loggedIn) return;
+    setLoginUrl(null);
+    setCallbackUrl("");
+  }, [loggedIn]);
   if (!codex) return <div className="h-32" />;
 
   const run = async (operation: () => Promise<void>) => {
@@ -54,6 +61,8 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
   if (!codex.runtime.found) {
     return <AgentRuntimeSection runtime={codex.runtime} onRecheck={async () => onChange(await api.readCodexStatus(true))} onError={onError} />;
   }
+
+  const submitCallback = () => void run(async () => onChange(await api.submitCodexLoginCallback(callbackUrl)));
 
   const shownModelText = modelText ?? codex.models.join("\n");
 
@@ -89,6 +98,7 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
                   void run(async () => {
                     const { url } = await api.startCodexLogin();
                     setLoginUrl(url);
+                    setCallbackUrl("");
                     window.open(url, "_blank", "noopener");
                   })
                 }
@@ -106,7 +116,32 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
                 </>
               )}
             </div>
-            {loginUrl && <p className="text-[12px] text-muted-foreground">{t("Nach der Anmeldung im Browser kommt Harnold von selbst weiter.")}</p>}
+            {loginUrl && (
+              <>
+                <p className="text-[12px] text-muted-foreground">
+                  {t("Nach der Anmeldung im Browser kommt Harnold von selbst weiter.")}{" "}
+                  {t("Zeigt der Browser stattdessen „Seite nicht erreichbar“ (Harnold läuft auf einem Server)? Dann die Adresse aus der Adresszeile hier einfügen:")}
+                </p>
+                <div className="flex gap-2">
+                  <Input
+                    value={callbackUrl}
+                    autoComplete="off"
+                    placeholder="http://127.0.0.1:1455/auth/callback?code=…"
+                    className="font-mono"
+                    onChange={(changeEvent) => setCallbackUrl(changeEvent.target.value)}
+                    onKeyDown={(keyboardEvent) => {
+                      if (isActionEnter(keyboardEvent)) {
+                        keyboardEvent.preventDefault();
+                        if (callbackUrl.trim() && !busy) submitCallback();
+                      }
+                    }}
+                  />
+                  <Button type="button" size="sm" className="h-9" disabled={!callbackUrl.trim() || busy} onClick={submitCallback}>
+                    {t("Verbinden")}
+                  </Button>
+                </div>
+              </>
+            )}
           </div>
         )
       ) : (

@@ -29,6 +29,10 @@ export const englishTexts: Record<string, string> = {
   "{0} kann nicht von Harnold geladen werden": "{0} can't be downloaded by Harnold",
   "Codex ist nicht installiert – Einstellungen → Agent": "Codex is not installed – Settings → Agent",
   "Keine Anmelde-URL von Codex erhalten": "No sign-in URL received from Codex",
+  "Das ist nicht die Adresse nach der Anmeldung – sie beginnt mit http://127.0.0.1:1455/auth/callback?code=":
+    "This is not the address shown after signing in – it starts with http://127.0.0.1:1455/auth/callback?code=",
+  "Die Adresse gehört zu einer älteren Anmeldung – bitte neu anmelden": "This address belongs to an earlier sign-in – please sign in again",
+  "Anmeldung bei Codex fehlgeschlagen – bitte neu anmelden": "Codex sign-in failed – please sign in again",
   "Codex ist nicht angemeldet – Einstellungen → Agent": "Codex is not signed in – Settings → Agent",
   "{0} bietet keine Kontextanzeige": "{0} has no context display",
   "Unbekannter Agent": "Unknown agent",

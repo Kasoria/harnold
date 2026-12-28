@@ -37,8 +37,8 @@ function tomlValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export async function startAppServer(executablePath: string, options: { config: AppServerParams; env: NodeJS.ProcessEnv; cwd: string }, handlers: AppServerHandlers): Promise<AppServer> {
-  const child = spawn(executablePath, ["app-server", ...configOverrides(options.config)], { env: options.env, cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"] });
+export async function startAppServer(executablePath: string, options: { config: AppServerParams; env: NodeJS.ProcessEnv; cwd: string; timeout?: number }, handlers: AppServerHandlers): Promise<AppServer> {
+  const child = spawn(executablePath, ["app-server", ...configOverrides(options.config)], { env: options.env, cwd: options.cwd, timeout: options.timeout, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map<number, { resolve: (result: unknown) => void; reject: (error: Error) => void }>();
   let nextId = 0;
   let closed = false;
@@ -95,7 +95,36 @@ export async function startAppServer(executablePath: string, options: { config: 
       child.kill();
     },
   };
-  await appServer.call("initialize", { clientInfo: { name: "harnold", title: "Harnold", version: "1.0.0" }, capabilities: { experimentalApi: true, requestAttestation: false } });
+  try {
+    await appServer.call("initialize", { clientInfo: { name: "harnold", title: "Harnold", version: "1.0.0" }, capabilities: { experimentalApi: true, requestAttestation: false } });
+  } catch (error) {
+    appServer.close();
+    throw error;
+  }
   send({ method: "initialized" });
   return appServer;
+}
+
+/** Read the same catalog as the Codex picker without starting a chat. */
+export async function listCodexModels(executablePath: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const server = await startAppServer(executablePath, { config: {}, env, cwd: process.cwd(), timeout: 5000 }, {
+    onNotification() {},
+    onExit() {},
+    async onRequest() { throw new Error("Unexpected request during model/list"); },
+  });
+  try {
+    const models = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page: { data: { model: string; hidden?: boolean }[]; nextCursor?: string | null } =
+        await server.call("model/list", { cursor, includeHidden: false });
+      for (const entry of page.data) {
+        if (!entry.hidden && typeof entry.model === "string" && entry.model) models.add(entry.model);
+      }
+      cursor = page.nextCursor ?? null;
+    } while (cursor);
+    return [...models];
+  } finally {
+    server.close();
+  }
 }

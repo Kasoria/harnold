@@ -37,7 +37,8 @@ import { discoverProviderModels, providerInputSchema, providerStore } from "./pr
 import { agentBackends } from "./backends/index.ts";
 import { agentBackendSettings, isAgentBackendId, normalizeBackendId } from "./agent-backend-settings.ts";
 import { agentRoleSettings } from "./agent-roles.ts";
-import { codexAuth, codexSettings } from "./codex-auth.ts";
+import { listCodexModels } from "./backends/codex-app-server.ts";
+import { codexAuth, codexSettings, codexDefaultModel } from "./codex-auth.ts";
 import { listDevServers, openDevServer, startPreviewProxy } from "./dev-servers.ts";
 import { attachTerminal, closeProjectTerminals, closeTerminal, createTerminal, listTerminals, terminalAvailable, terminalProjectId, type TerminalClientMessage } from "./terminal.ts";
 import { gitBranches, gitCommit, gitCreateBranch, gitDiff, gitDiscard, gitInit, gitLog, gitPull, gitPush, gitStage, gitStatus, gitSwitch, gitUnstage } from "./git.ts";
@@ -1428,7 +1429,24 @@ app.put("/api/agent-roles", async (context) => {
 
 // --- Agent programs (Claude Code, Codex, …) ---
 const codexSettingsSchema = z.object({ mode: z.enum(["login", "apiKey"]), apiKey: z.string().optional(), models: z.array(z.string()).optional() });
-const codexView = async (forceRefresh = false) => ({ ...(await codexAuth.status(forceRefresh)), models: codexSettings.models() });
+let codexCatalog: { executable: string; expires: number; models: Promise<string[]> } | undefined;
+const codexView = async (forceRefresh = false) => {
+  const status = await codexAuth.status(forceRefresh);
+  const executable = status.runtime.executablePath;
+  if (status.mode !== "login" || !status.ready || status.loginPending || !executable) {
+    codexCatalog = undefined;
+  } else if (forceRefresh || codexCatalog?.executable !== executable || codexCatalog.expires <= Date.now()) {
+    const models = listCodexModels(executable, codexAuth.agentEnvironment()).catch(() => {
+      if (codexCatalog?.models === models) codexCatalog = undefined;
+      return [];
+    });
+    codexCatalog = { executable, expires: Date.now() + 300_000, models };
+  }
+  const customModels = codexSettings.models();
+  const models = new Set([...(await codexCatalog?.models ?? []), ...customModels]);
+  models.delete(codexDefaultModel);
+  return { ...status, customModels, models: [...models] };
+};
 
 app.get("/api/agent-backends", async (context) => context.json(await agentBackends.view(context.req.query("refresh") === "1")));
 app.put("/api/agent-backends-active", async (context) => {

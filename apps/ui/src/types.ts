@@ -459,7 +459,7 @@ export type CodexStatus = {
   loginPending: boolean;
   ready: boolean;
   runtime: AgentRuntimeStatus;
-  /** Extra model ids the user added (besides Codex's own default). */
+  customModels?: string[];
   models: string[];
 };
 

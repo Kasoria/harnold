@@ -64,7 +64,7 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
 
   const submitCallback = () => void run(async () => onChange(await api.submitCodexLoginCallback(callbackUrl)));
 
-  const shownModelText = modelText ?? codex.models.join("\n");
+  const shownModelText = modelText ?? (codex.customModels ?? codex.models).join("\n");
 
   return (
     <div className="grid gap-5">
@@ -175,7 +175,7 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
       <FormField label={t("Weitere Modelle")} hint={t("Modell-IDs, eine pro Zeile. „Codex-Standard“ ist immer dabei.")}>
         <Textarea value={shownModelText} rows={3} className="font-mono text-[13px]" onChange={(changeEvent) => setModelText(changeEvent.target.value)} />
       </FormField>
-      {modelText !== null && modelText !== codex.models.join("\n") && (
+      {modelText !== null && modelText !== (codex.customModels ?? codex.models).join("\n") && (
         <div>
           <Button
             size="sm"

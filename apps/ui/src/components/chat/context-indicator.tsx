@@ -54,6 +54,7 @@ export function ContextIndicator(props: {
   contextTokens: number | null;
   contextWindow: number | null;
   running: boolean;
+  /** Undefined = the program compacts on its own. */
   onCompact: () => void;
   /** Project whose environment decides which login the limits belong to. */
   projectId: string;
@@ -180,7 +181,7 @@ export function ContextIndicator(props: {
               disabled={props.running}
               onClick={() => {
                 setOpen(false);
-                props.onCompact();
+                props.onCompact?.();
               }}
             >
               {t("Komprimieren")}

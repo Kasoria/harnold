@@ -3,7 +3,7 @@ import { ErrorBoundary } from "@/components/error-boundary";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, connectEvents } from "@/api";
 import { recordFileActivity } from "@/lib/file-activity";
-import type { BackgroundTask, EffortLevel, TeamAgent, Attachment, SessionReference, Channel, MailInbox, ChatItem, AgentBackendsView, ClaudeAuthStatus, CodexStatus, ProvidersView, DesignSystemLinkTarget, Environment, PermissionMode, PermissionRequest, Project, QueuedMessage, ServerEvent, Session, Task, VoiceSettingsView } from "@/types";
+import type { BackgroundTask, EffortLevel, TeamAgent, Attachment, SessionReference, Channel, MailInbox, ChatItem, AgentBackendsView, ClaudeAuthStatus, CodexStatus, ProvidersView, DesignSystemLinkTarget, Environment, PermissionMode, PermissionRequest, Project, QueuedMessage, ServerEvent, Session, Task, VoiceSettingsView, AgentBackendId } from "@/types";
 import { cn } from "@/lib/utils";
 import { safeStorage } from "@/lib/storage";
 import { useTheme } from "@/hooks/use-theme";
@@ -426,11 +426,21 @@ export function App() {
    * Model a turn uses when neither the unit nor the team member picks one: the role's default (chat or background),
    * else the environment model, else the workspace default. Shown by name in the pickers.
    */
-  const inheritedModelFor = (projectId: string | null, role: AgentRole = "chat"): InheritedModel => {
-    const roleModel = agentRoles[role].model;
-    if (roleModel) return { model: roleModel, source: role === "automation" ? t("Rolle Hintergrundläufe") : t("Rolle Unterhaltungen") };
+  const inheritedModelFor = (projectId: string | null, role: AgentRole = "chat"): InheritedModel & { backendId: AgentBackendId | null } => {
     const environment = environments.find((candidate) => projectId && candidate.projectIds.includes(projectId));
-    return environment?.model ? { model: environment.model, source: environment.name } : { model: defaultModel, source: t("Einstellungen") };
+    // The program that applies when none is picked: the role's, else the environment's, else the workspace's.
+    const claudeMode = environment?.claudeMode ?? "inherit";
+    const environmentBackendId: AgentBackendId | null = claudeMode.startsWith("backend:")
+      ? (claudeMode.slice("backend:".length) as AgentBackendId)
+      : claudeMode === "inherit"
+        ? (agentBackends?.activeId ?? null)
+        : providers?.providers.find((provider) => claudeMode === `provider:${provider.id}`)?.protocol === "openai"
+          ? "native"
+          : "claude-code";
+    const backendId = agentRoles[role].backendId ?? environmentBackendId;
+    const roleModel = agentRoles[role].model;
+    if (roleModel) return { model: roleModel, backendId, source: role === "automation" ? t("Rolle Hintergrundläufe") : t("Rolle Unterhaltungen") };
+    return environment?.model ? { model: environment.model, backendId, source: environment.name } : { model: defaultModel, backendId, source: t("Einstellungen") };
   };
 
   const sessionReferenceFor = (sessionId: string): SessionReference | null => {
@@ -763,13 +773,13 @@ export function App() {
   };
 
   /** Ensures a session exists, then sends — used by the composer and by "In Code übernehmen". */
-  const sendToAgent = async (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel) => {
+  const sendToAgent = async (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel, backendId?: AgentBackendId) => {
     if (!activeProjectId) return;
     try {
       const targetSessionId = activeSessionId ?? (await createSession(activeProjectId))?.id;
-      // A session created by this very send remembers the model it was started with.
-      if (targetSessionId && !activeSessionId && model) await api.updateSession(targetSessionId, { model });
-      if (targetSessionId) await api.sendMessage(targetSessionId, text, permissionMode, model, attachments, effort);
+      // A session created by this very send remembers the model and program it was started with.
+      if (targetSessionId && !activeSessionId && (model || backendId)) await api.updateSession(targetSessionId, { model: model ?? null, backendId: backendId ?? null });
+      if (targetSessionId) await api.sendMessage(targetSessionId, text, permissionMode, model, attachments, effort, backendId);
     } catch (sendError) {
       reportError(sendError);
     }
@@ -1144,7 +1154,7 @@ export function App() {
       onOpenWorkspace={() => setWorkspaceVisibility(true)}
       onSend={sendToAgent}
       onSubmitSecret={(requestId, value) => api.submitSecretInput(requestId, value).catch(reportError)}
-      onSessionModelChange={(model) => activeSessionId && api.updateSession(activeSessionId, { model: model || null }).catch(reportError)}
+      onSessionModelChange={(model, backendId) => activeSessionId && api.updateSession(activeSessionId, { model: model || null, backendId }).catch(reportError)}
       inheritedModel={inheritedModelFor(activeProjectId)}
       onInterrupt={() => activeSessionId && api.interrupt(activeSessionId).catch(reportError)}
       onAnswerPermission={(requestId, answer) => api.answerPermission(requestId, answer).catch(reportError)}

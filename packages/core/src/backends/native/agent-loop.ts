@@ -11,9 +11,11 @@ import { t } from "../../i18n.ts";
 import { streamModel, type ChatMessage, type ContentPart, type ModelEvent, type ToolCall, type ToolDefinition } from "./model-adapters.ts";
 import { askUserQuestionDefinition, nativeToolByName, nativeTools, type NativeToolContext, type ToolRisk } from "./tools.ts";
 import { connectMcpTools, type McpToolHandle } from "./mcp-tools.ts";
-import type { PermissionMode, TurnEvent, TurnInput } from "../types.ts";
+import type { PermissionMode, SteerInput, TurnEvent, TurnInput } from "../types.ts";
+import { recordFileCheckpoint } from "../../file-checkpoints.ts";
 import { parseNativeModel } from "./settings.ts";
 import { agentExtensions, type ExtensionSkill } from "../../agent-extensions.ts";
+import { externalMcpServers } from "../../external-mcp.ts";
 import { folderStore } from "../../folders.ts";
 import { eventHub } from "../../events.ts";
 
@@ -133,21 +135,8 @@ const skillToolDefinition: ToolDefinition = {
   inputSchema: { type: "object", properties: { skill: { type: "string", description: "Name des Skills" }, args: { type: "string", description: "Optionale Angaben für den Skill" } }, required: ["skill"] },
 };
 
-const skillText = (skill: ExtensionSkill) => `Skill „${skill.name}“ (Basisverzeichnis: ${skill.directory}):\n\n${agentExtensions.readSkill(skill)}`;
 
-/** "/name args" → the command's prompt or the skill's instructions; anything else stays as typed. */
-function expandSlashCommand(promptText: string, project: TurnInput["project"], skills: ExtensionSkill[]): string {
-  const match = promptText.match(/^\/([\w:.-]+)(?:[ \t]+([\s\S]*))?$/);
-  if (!match) return promptText;
-  const [, name, argumentText = ""] = match;
-  const command = agentExtensions.commands(project).find((candidate) => candidate.name === name);
-  if (command) return agentExtensions.expandCommand(command, argumentText);
-  const skill = skills.find((candidate) => candidate.name === name);
-  if (skill) return `${skillText(skill)}${argumentText.trim() ? `\n\n---\n\n${argumentText.trim()}` : ""}`;
-  return promptText;
-}
-
-function userMessageFor(input: TurnInput, promptText: string): StoredMessage {
+function userMessageFor(input: Pick<TurnInput, "project" | "attachments">, promptText: string): StoredMessage {
   const parts: StoredPart[] = [];
   const references: string[] = [];
   for (const attachment of input.attachments) {
@@ -158,6 +147,30 @@ function userMessageFor(input: TurnInput, promptText: string): StoredMessage {
   }
   parts.unshift({ type: "text", text: [...references, promptText].filter(Boolean).join("\n\n") });
   return { role: "user", content: parts };
+}
+
+/** Messages sent while a turn runs; it reads them before its next step. */
+const steeredMessages = new Map<string, { messageId: string; message: StoredMessage }[]>();
+
+export function steerNativeTurn(sessionId: string, steerInput: SteerInput): boolean {
+  const waiting = steeredMessages.get(sessionId);
+  waiting?.push({ messageId: steerInput.userMessageId, message: userMessageFor(steerInput, steerInput.promptText) });
+  return Boolean(waiting);
+}
+
+/** Replaces the history by a summary the model writes itself (like /compact). */
+async function summarized(history: StoredMessage[], request: Omit<Parameters<typeof streamModel>[1], "messages">, protocol: Parameters<typeof streamModel>[0]): Promise<StoredMessage[]> {
+  const instruction: StoredMessage = {
+    role: "user",
+    content: [{ type: "text", text: "Fasse die Unterhaltung bis hierher zusammen, damit du ohne den Verlauf weiterarbeiten kannst: Auftrag, Entscheidungen, Stand, betroffene Dateien, Offenes. Nur die Zusammenfassung, keine Werkzeuge." }],
+  };
+  let summary = "";
+  for await (const modelEvent of streamModel(protocol, { ...request, messages: hydrate([...history, instruction]) })) if (modelEvent.type === "done") summary = modelEvent.text.trim();
+  if (!summary) throw new Error(t("Die Zusammenfassung ist fehlgeschlagen."));
+  return [
+    { role: "user", content: [{ type: "text", text: `Zusammenfassung der bisherigen Unterhaltung:\n\n${summary}` }] },
+    { role: "assistant", text: "Verstanden, ich arbeite auf diesem Stand weiter.", toolCalls: [] },
+  ];
 }
 
 const answersOf = (updatedInput: Record<string, unknown> | undefined): string => {
@@ -187,22 +200,36 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
     history.push(message);
     agentMessageStore.append(sessionId, message);
   };
-  const skills = agentExtensions.skills(input.project);
-  remember(userMessageFor(input, expandSlashCommand(input.promptText, input.project, skills)));
+  const skills = agentExtensions.skills(input.location);
+  const compactRequested = Boolean(input.resumeSessionId) && /^\/compact\b/.test(input.promptText.trim());
+  // Slash commands arrive already expanded (agent.ts does it for every program that can't).
+  if (!compactRequested) remember(userMessageFor(input, input.promptText));
+  let userMessageId = input.userMessageId;
 
   const cwd = input.workingDirectory || input.project.path || os.homedir();
   const projectEnvironment = environmentStore.forProject(input.project.id);
   const toolContext: NativeToolContext = {
     cwd,
-    allowedRoots: [cwd, designSystemsDirectory, memoryConfig.workspaceDirectory(), ...(projectEnvironment ? [environmentMemoryDirectory(projectEnvironment.id)] : []), ...agentExtensions.readableRoots(input.project), ...input.session.directories],
+    allowedRoots: [cwd, designSystemsDirectory, memoryConfig.workspaceDirectory(), ...(projectEnvironment ? [environmentMemoryDirectory(projectEnvironment.id)] : []), ...agentExtensions.readableRoots(input.location), ...input.session.directories],
     env: input.env,
     signal: input.signal,
     permissionMode: input.permissionMode,
     // Skills and plugin files stay readable for the in-process file tools.
-    sandbox: input.sandbox ? { ...input.sandbox, readOnly: [...input.sandbox.readOnly, ...agentExtensions.readableRoots(input.project)] } : null,
+    sandbox: input.sandbox ? { ...input.sandbox, readOnly: [...input.sandbox.readOnly, ...agentExtensions.readableRoots(input.location)] } : null,
   };
 
-  const mcp = await connectMcpTools(input.project, sessionId, input.permissionMode, input.sandbox);
+  const mcp = await connectMcpTools(input.project, sessionId, input.permissionMode, {
+    sandbox: input.sandbox,
+    env: input.env,
+    externalServers: externalMcpServers({
+      backendId: "native",
+      workingDirectory: cwd,
+      projectPath: input.project.path,
+      variables: input.env,
+      claudeConfigDirectory: input.claudeConfigDirectory,
+      sandboxed: Boolean(input.sandbox),
+    }),
+  });
   for (const warning of mcp.warnings) yield { type: "item", payload: { kind: "notice", text: t("MCP-Server nicht verbunden: {0}", warning) } };
   const mcpByName = new Map(mcp.tools.map((tool) => [tool.name, tool]));
   const toolDefinitions: ToolDefinition[] = [
@@ -226,7 +253,7 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
       const skill = skills.find((candidate) => candidate.name === call.input.skill);
       if (!skill) return { content: `Skill nicht gefunden: ${String(call.input.skill)}. Verfügbar: ${skills.map((candidate) => candidate.name).join(", ")}`, isError: true };
       const extra = typeof call.input.args === "string" && call.input.args.trim() ? `\n\n---\nAngaben: ${call.input.args.trim()}` : "";
-      return { content: `${skillText(skill)}${extra}`, isError: false };
+      return { content: `${agentExtensions.skillText(skill)}${extra}`, isError: false };
     }
     const nativeTool = nativeToolByName.get(call.name);
     const mcpTool = mcpByName.get(call.name);
@@ -262,6 +289,9 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
       toolInput = decision.updatedInput ?? call.input;
     }
     try {
+      if (nativeTool?.risk === "edit" && typeof toolInput.file_path === "string") {
+        recordFileCheckpoint({ sessionId, messageId: userMessageId, filePath: path.resolve(cwd, toolInput.file_path), confinedTo: input.location.confinedTo });
+      }
       if (nativeTool) return { content: await nativeTool.run(toolInput, toolContext), isError: false };
       const result = await mcpTool!.call(toolInput, input.signal);
       return { content: result.text, isError: result.isError };
@@ -270,8 +300,45 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
     }
   };
 
+  const modelRequest = () => ({
+    baseUrl: provider.baseUrl,
+    apiKey: providerStore.apiKeyOf(provider.id),
+    model: parsedModel.modelId,
+    system: systemPrompt(input, cwd, mcp.tools, skills),
+    tools: toolDefinitions,
+    signal: input.signal,
+    // Same key for every step of a conversation: the provider can serve the grown prefix from its cache.
+    cacheKey: sessionId,
+  });
+  const compact = async () => {
+    const summary = await summarized(history, modelRequest(), provider.protocol);
+    history.splice(0, history.length, ...summary);
+    agentMessageStore.replace(sessionId, history);
+  };
+  steeredMessages.set(sessionId, []);
+
   try {
-    for (let step = 0; step < maxSteps; step++) {
+    if (compactRequested) {
+      await compact();
+      yield { type: "item", payload: { kind: "notice", text: t("Kontext zusammengefasst") } };
+      success = true;
+    }
+    for (let step = 0; !compactRequested && step < maxSteps; step++) {
+      for (const steered of steeredMessages.get(sessionId)!.splice(0)) {
+        userMessageId = steered.messageId;
+        remember(steered.message);
+      }
+      // A long history is summarized (between exchanges); whatever is still too big gets shortened.
+      if (step === 0 && history.length > 1 && history.reduce((sum, message) => sum + sizeOf(message), 0) > historyCharacterBudget) {
+        const latest = history.pop()!;
+        try {
+          await compact();
+          yield { type: "item", payload: { kind: "notice", text: t("Kontext zusammengefasst") } };
+        } catch (summaryError) {
+          if (input.signal.aborted) throw summaryError;
+        }
+        remember(latest);
+      }
       const shortened = trimmed(history);
       if (shortened) {
         history.splice(0, history.length, ...shortened);
@@ -280,17 +347,7 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
 
       let reasoning = "";
       let done: Extract<ModelEvent, { type: "done" }> | null = null;
-      for await (const modelEvent of streamModel(provider.protocol, {
-        baseUrl: provider.baseUrl,
-        apiKey: providerStore.apiKeyOf(provider.id),
-        model: parsedModel.modelId,
-        system: systemPrompt(input, cwd, mcp.tools, skills),
-        messages: hydrate(history),
-        tools: toolDefinitions,
-        signal: input.signal,
-        // Same key for every step of a conversation: the provider can serve the grown prefix from its cache.
-        cacheKey: sessionId,
-      })) {
+      for await (const modelEvent of streamModel(provider.protocol, { ...modelRequest(), messages: hydrate(history) })) {
         if (modelEvent.type === "text_delta") yield { type: "text_delta", text: modelEvent.text };
         else if (modelEvent.type === "reasoning_delta") {
           reasoning += modelEvent.text;
@@ -310,6 +367,7 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
         yield { type: "context_size", tokens: contextTokens };
       }
       if (!done.toolCalls.length) {
+        if (steeredMessages.get(sessionId)!.length) continue;
         success = true;
         break;
       }
@@ -328,6 +386,7 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
     if (input.signal.aborted) throw turnError;
     errorText = turnError instanceof Error ? turnError.message : String(turnError);
   } finally {
+    steeredMessages.delete(sessionId);
     // Every tool call needs a result, or the next request is rejected.
     const last = history[history.length - 1];
     if (last?.role === "assistant" && last.toolCalls.length) {

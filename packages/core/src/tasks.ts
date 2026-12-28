@@ -264,10 +264,10 @@ function sessionForRun(task: Task, startedAt: number) {
     const continuedSession = taskRow?.continued_session_id ? sessionStore.get(taskRow.continued_session_id) : undefined;
     if (continuedSession && continuedSession.projectId === task.projectId) {
       const resetDue = task.contextResetRuns !== null && (taskRow?.runs_since_reset ?? 0) >= task.contextResetRuns;
-      // A conversation lives inside one agent program: a different program starts it without the old context.
-      const programChanged = task.backendId !== null && task.backendId !== continuedSession.backendId;
-      if (continuedSession.agentId !== agentId || resetDue || programChanged) {
-        sessionStore.update(continuedSession.id, { agentId, agentSessionId: null, ...(programChanged ? { backendId: task.backendId } : {}) });
+      // Another agent program takes the history over by itself (see session-handover.ts).
+      if (continuedSession.agentId !== agentId || resetDue) {
+        sessionStore.resetAgentContext(continuedSession.id);
+        sessionStore.update(continuedSession.id, { agentId });
         database.prepare("UPDATE tasks SET runs_since_reset = 0 WHERE id = ?").run(task.id);
         if (resetDue) {
           const chatItem = chatItemStore.append(continuedSession.id, { kind: "notice", text: t("Neuer Kontext: Der Agent beginnt ab hier ohne die Läufe davor (nach {0} Läufen).", task.contextResetRuns) });

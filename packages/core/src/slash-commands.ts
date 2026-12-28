@@ -1,9 +1,8 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { settingsStore } from "./settings.ts";
 import type { Project } from "./db.ts";
+import { agentExtensions } from "./agent-extensions.ts";
+import type { AgentBackendId } from "./agent-backend-settings.ts";
 
 export type AgentCommand = { name: string; description: string; argumentHint: string };
 
@@ -21,36 +20,13 @@ const knownAgentCommands: AgentCommand[] = [
 
 const cacheKey = (projectId: string) => `agentCommands.${projectId}`;
 
-function frontmatterDescription(filePath: string): string {
-  try {
-    const content = fs.readFileSync(filePath, "utf8");
-    const descriptionLine = /^description:\s*["']?(.+?)["']?\s*$/m.exec(content.split(/^---\s*$/m)[1] ?? "");
-    return descriptionLine?.[1] ?? content.replace(/^---[\s\S]*?---/, "").trim().split("\n")[0]?.slice(0, 120) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-/** Custom commands and skills on disk – a stand-in before the first turn of a project. */
-function scanCommandsOnDisk(project: Project): AgentCommand[] {
-  const userDirectory = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
-  const foundCommands: AgentCommand[] = [];
-  for (const baseDirectory of [userDirectory, path.join(project.path, ".claude")]) {
-    const commandsDirectory = path.join(baseDirectory, "commands");
-    if (fs.existsSync(commandsDirectory)) {
-      for (const fileName of fs.readdirSync(commandsDirectory).filter((entryName) => entryName.endsWith(".md"))) {
-        foundCommands.push({ name: fileName.replace(/\.md$/, ""), description: frontmatterDescription(path.join(commandsDirectory, fileName)), argumentHint: "" });
-      }
-    }
-    const skillsDirectory = path.join(baseDirectory, "skills");
-    if (fs.existsSync(skillsDirectory)) {
-      for (const skillName of fs.readdirSync(skillsDirectory)) {
-        const skillFile = path.join(skillsDirectory, skillName, "SKILL.md");
-        if (fs.existsSync(skillFile)) foundCommands.push({ name: skillName, description: frontmatterDescription(skillFile), argumentHint: "" });
-      }
-    }
-  }
-  return foundCommands;
+/** Commands and skills on disk – the same for every agent program. */
+function sharedCommands(project: Project): AgentCommand[] {
+  const location = { workingDirectory: project.path };
+  return [
+    ...agentExtensions.commands(location).map(({ name, description, argumentHint }) => ({ name, description, argumentHint })),
+    ...agentExtensions.skills(location).map(({ name, description }) => ({ name, description, argumentHint: "" })),
+  ];
 }
 
 export const agentCommands = {
@@ -65,11 +41,13 @@ export const agentCommands = {
     );
   },
 
-  list(project: Project): AgentCommand[] {
+  list(project: Project, backendId: AgentBackendId): AgentCommand[] {
+    // Claude Code has built-ins of its own (/compact …); the others get the shared commands and skills.
+    if (backendId !== "claude-code") return [...new Map(sharedCommands(project).map((command) => [command.name, command])).values()];
     const reported = settingsStore.read<AgentCommand[]>(cacheKey(project.id), []);
     const germanDescriptions = new Map(knownAgentCommands.map((command) => [command.name, command.description]));
     const merged = new Map<string, AgentCommand>();
-    for (const command of [...knownAgentCommands, ...(reported.length ? reported : scanCommandsOnDisk(project))]) {
+    for (const command of [...knownAgentCommands, ...(reported.length ? reported : sharedCommands(project))]) {
       if (hiddenCommandNames.has(command.name)) continue;
       merged.set(command.name, { ...command, description: germanDescriptions.get(command.name) ?? command.description });
     }

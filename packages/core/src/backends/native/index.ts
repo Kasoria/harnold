@@ -1,6 +1,6 @@
 import { t } from "../../i18n.ts";
 import type { AgentBackend } from "../types.ts";
-import { runNativeTurn } from "./agent-loop.ts";
+import { runNativeTurn, steerNativeTurn } from "./agent-loop.ts";
 import { nativeModels, nativeSettings } from "./settings.ts";
 
 export { nativeModels, nativeSettings };
@@ -9,7 +9,7 @@ export { nativeModels, nativeSettings };
 export const nativeBackend: AgentBackend = {
   id: "native",
   name: "Harnold-Agent",
-  capabilities: { interactivePermissions: true, questions: true, contextBreakdown: false, forkAtMessage: false, extensions: true },
+  capabilities: { interactivePermissions: true, questions: true, contextBreakdown: false, forkAtMessage: false, steering: true, rewindFiles: true, extensions: true },
 
   async status() {
     return { id: "native", name: "Harnold-Agent", ready: nativeModels().length > 0, runtime: null, capabilities: nativeBackend.capabilities };
@@ -21,4 +21,5 @@ export const nativeBackend: AgentBackend = {
 
   defaultModel: () => nativeSettings.defaultModel(),
   runTurn: runNativeTurn,
+  steer: steerNativeTurn,
 };

@@ -22,8 +22,13 @@ import { publishFileActivity } from "./file-activity.ts";
 import { agentActors } from "./auth/access.ts";
 import { requireEnvironmentUse } from "./auth/policy.ts";
 import { policyFor, prepareClaudeSandbox, prepareCodexSandbox, sandboxContext, sandboxedEnvironment, sandboxedUserFor, type SandboxPolicy } from "./sandbox.ts";
-import { claudeExecutable } from "./claude-auth.ts";
 import { codexExecutable } from "./codex-auth.ts";
+import { claudeExecutable, claudeProfileForEnvironment } from "./claude-auth.ts";
+import { rewindFileCheckpoints } from "./file-checkpoints.ts";
+import { config } from "./config.ts";
+import { agentExtensions, type ExtensionLocation } from "./agent-extensions.ts";
+import { instructionsFor } from "./agent-instructions.ts";
+import { handoverFor, threadOf } from "./session-handover.ts";
 
 /** A folder inside the chat's repository is used from its worktree instead (same relative place). */
 const throughWorktree = (folderPath: string, session: Session): string => {
@@ -172,19 +177,19 @@ function modelFitsBackend(model: string, backendId: AgentBackendId): boolean {
 }
 
 /**
- * Program of this conversation: the one its context already lives in, else the unit's own choice, else the role's
- * default (interactive or background), else the environment's, else the workspace-wide one.
+ * Program for the next turn: the caller's (composer, task, channel), else the one picked in the conversation,
+ * else the team member's, the role's (interactive or background), the environment's or the one in the settings.
+ * Changing the setting applies to running conversations too – the history is handed over (session-handover.ts).
  */
 function backendIdFor(sessionId: string, requestedBackendId: string | null | undefined, role: AgentRole): AgentBackendId {
   const session = sessionStore.get(sessionId);
   if (!session) throw new Error(t("Session nicht gefunden"));
-  // A conversation that already has a program keeps it – its context lives in that program.
-  const running = session.agentSessionId ? (normalizeBackendId(session.backendId) ?? defaultAgentBackendId) : null;
+  const teamAgent = session.agentId ? teamStore.get(session.agentId) : undefined;
   return (
-    running ??
     normalizeBackendId(requestedBackendId) ??
+    normalizeBackendId(session.pickedBackendId) ??
+    normalizeBackendId(teamAgent?.backendId) ??
     agentRoleSettings.of(role).backendId ??
-    normalizeBackendId(session.backendId) ??
     environmentStore.backendFor(session.projectId)
   );
 }
@@ -202,8 +207,7 @@ async function turnContextFor(
   const project = projectStore.get(session.projectId);
   if (!project) throw new Error(t("Projekt nicht gefunden"));
   const teamAgent = session.agentId ? teamStore.get(session.agentId) : undefined;
-  // The unit's own program (task, channel, mailbox, team member) wins over the role's and the workspace's one.
-  const backendId = backendIdFor(sessionId, requestedBackendId ?? teamAgent?.backendId ?? null, role);
+  const backendId = backendIdFor(sessionId, requestedBackendId, role);
   const roleDefaults = agentRoleSettings.of(role);
   const backend = agentBackends.get(backendId);
   const agentSetup = await environmentStore.agentSetupFor(project.id, backendId);
@@ -211,13 +215,20 @@ async function turnContextFor(
   const directories = sessionDirectories(session, project);
   const workingDirectory = sessionWorkingDirectory(session, project);
   const fitting = (candidate?: string | null) => (candidate && modelFitsBackend(candidate, backendId) ? candidate : undefined);
+  const environment = environmentStore.forProject(project.id);
+  // Claude's account of this project: its MCP servers and memory count for every program.
+  const claudeConfigDirectory = environment?.claudeMode === "subscription" ? claudeProfileForEnvironment(environment.id).configDirectory : process.env.CLAUDE_CONFIG_DIR;
   // A member's agent runs in a sandbox: only its folders, its own home, none of Harnold's secrets.
   let env = agentSetup.env;
   let sandbox: SandboxPolicy | null = null;
   const sandboxedUserId = sandboxedUserFor(agentActors.userIdFor(sessionId));
+  const location: ExtensionLocation = { workingDirectory, ...(sandboxedUserId ? { confinedTo: [workingDirectory, project.path, ...directories].filter(Boolean) } : {}) };
   if (sandboxedUserId) {
     const executable = backendId === "claude-code" ? await claudeExecutable() : backendId === "codex" ? await codexExecutable() : null;
-    sandbox = policyFor(sandboxedUserId, { writable: [workingDirectory, ...directories], projectId: project.id, executables: executable ? [executable] : [] });
+    // Skills and the folder of links to them must be readable inside the sandbox.
+    const skillBridge = backendId === "claude-code" ? agentExtensions.claudeBridge(config.dataDirectory, location) : null;
+    const readable = [...agentExtensions.readableRoots(location), ...(skillBridge ? [skillBridge] : [])];
+    sandbox = policyFor(sandboxedUserId, { writable: [workingDirectory, ...directories], readable, projectId: project.id, executables: executable ? [executable] : [] });
     if (backendId === "claude-code" && executable) ({ policy: sandbox, env } = await prepareClaudeSandbox(sandbox, env, executable, project.id));
     else if (backendId === "codex") env = prepareCodexSandbox(sandbox, env, project.id);
     else env = sandboxedEnvironment(env, sandbox, project.id);
@@ -226,7 +237,10 @@ async function turnContextFor(
     backend,
     context: {
       sessionId,
-      session: { ...session, directories },
+      // The thread of *this* program; another one's id would resume the wrong conversation.
+      session: { ...session, directories, agentSessionId: threadOf(session, backendId) },
+      location,
+      claudeConfigDirectory,
       project,
       workingDirectory,
       teamAgentId: session.agentId,
@@ -235,7 +249,7 @@ async function turnContextFor(
       model: fitting(model) || fitting(teamAgent?.model) || fitting(roleDefaults.model) || fitting(agentSetup.model) || backend.defaultModel(),
       env,
       sandbox,
-      systemPromptAppend: [harnoldSystemAppend(), whereAllowedContext(directories, workingDirectory), sandbox ? sandboxContext(sandbox) : "", worktreeContext(session), folderStore.contextFor(project), teamContextFor(project, session.agentId), environmentStore.contextFor(project.id), designSystemStore.contextFor(project.id, sessionId), memoryNotes.contextFor(project), memoryFiles.contextFor(project)]
+      systemPromptAppend: [harnoldSystemAppend(), whereAllowedContext(directories, workingDirectory), sandbox ? sandboxContext(sandbox) : "", worktreeContext(session), folderStore.contextFor(project), teamContextFor(project, session.agentId), environmentStore.contextFor(project.id), designSystemStore.contextFor(project.id, sessionId), memoryNotes.contextFor(project), memoryFiles.contextFor(project), instructionsFor({ backendId, workingDirectory, confinedTo: location.confinedTo, claudeConfigDirectory })]
         .filter(Boolean)
         .join("\n\n"),
     },
@@ -260,7 +274,9 @@ function applyTurnEvent(sessionId: string, turnEvent: TurnEvent, outcome: TurnOu
     case "item":
       persistAndPublish(
         sessionId,
-        turnEvent.payload.kind === "turn_result" ? { ...turnEvent.payload, agentSessionId: sessionStore.get(sessionId)?.agentSessionId ?? undefined } : turnEvent.payload,
+        turnEvent.payload.kind === "turn_result"
+          ? { ...turnEvent.payload, agentSessionId: sessionStore.get(sessionId)?.agentSessionId ?? undefined, backendId: sessionStore.get(sessionId)?.backendId ?? undefined }
+          : turnEvent.payload,
       );
       return;
     case "status":
@@ -284,7 +300,7 @@ async function adoptGeneratedTitle(sessionId: string, provisionalTitle: string, 
   try {
     const session = sessionStore.get(sessionId);
     if (!session?.agentSessionId || session.title !== provisionalTitle) return;
-    const { context } = await turnContextFor(sessionId, "default");
+    const { context } = await turnContextFor(sessionId, "default", undefined, backend.id);
     const generatedTitle = (await backend.generatedTitle?.(context))?.trim().slice(0, 80);
     if (!generatedTitle || sessionStore.get(sessionId)?.title !== provisionalTitle) return;
     sessionStore.update(sessionId, { title: generatedTitle });
@@ -328,6 +344,45 @@ function requestPermission(sessionId: string, toolName: string, toolInput: unkno
   });
 }
 
+/** The program of this turn now knows the conversation up to here (a turn that never answered does not count). */
+function markSeen(sessionId: string, outcome: TurnOutcome, interrupted: boolean): void {
+  const session = sessionStore.get(sessionId);
+  const thread = session?.backendId ? session.agentThreads[session.backendId] : undefined;
+  if (!session?.backendId || !thread || (!outcome.success && !outcome.finalText && !interrupted)) return;
+  const lastItemId = chatItemStore.list(sessionId).at(-1)?.id;
+  sessionStore.update(sessionId, { agentThreads: { ...session.agentThreads, [session.backendId]: { agentSessionId: session.agentSessionId, seenItemId: lastItemId } } });
+}
+
+/** Whether the program can branch the thread this version of a chat came from. */
+const forksItself = (session: Session, backendId: AgentBackendId) =>
+  session.pendingFork?.mode === "resume" && (session.pendingFork.backendId ?? "claude-code") === backendId && agentBackends.get(backendId).capabilities.forkAtMessage;
+
+/**
+ * Makes `backendId` the program of the conversation: parks the previous one's thread, takes up the new one's and
+ * returns the history it has not seen.
+ */
+function switchProgram(sessionId: string, backendId: AgentBackendId): { resumeSessionId: string | null; handover: string; switched: boolean } {
+  const session = sessionStore.get(sessionId)!;
+  const chatItems = chatItemStore.list(sessionId);
+  const previousBackendId = session.backendId;
+  const switched = Boolean(previousBackendId && previousBackendId !== backendId);
+  const agentThreads = { ...session.agentThreads };
+  if (switched) {
+    // Its process (and background tasks) must not write into a conversation that moved on.
+    agentBackends.get(normalizeBackendId(previousBackendId)).release?.(sessionId);
+    agentThreads[previousBackendId!] = { agentSessionId: session.agentSessionId, seenItemId: agentThreads[previousBackendId!]?.seenItemId ?? chatItems.at(-1)?.id };
+  }
+  const resumeSessionId = threadOf(session, backendId);
+  // Without an entry the thread has never been left: it saw everything.
+  const thread = agentThreads[backendId] ?? (resumeSessionId ? undefined : { agentSessionId: null, seenItemId: "" });
+  if (thread) agentThreads[backendId] = { agentSessionId: resumeSessionId, seenItemId: thread.seenItemId ?? chatItems.at(-1)?.id };
+  // A version of a chat that the program branches off itself already has the history.
+  const forks = !resumeSessionId && forksItself(session, backendId);
+  const handover = forks ? "" : handoverFor(chatItems, resumeSessionId, thread?.seenItemId, session.contextStartItemId);
+  sessionStore.update(sessionId, { backendId, agentSessionId: resumeSessionId, agentThreads });
+  return { resumeSessionId, handover, switched };
+}
+
 /** Runs one turn of a session (started by the user or by the agent itself): state, storage, cleanup, queue. */
 async function driveTurn(sessionId: string, abortController: AbortController, startTurn: () => AsyncGenerator<TurnEvent>): Promise<TurnOutcome> {
   const outcome: TurnOutcome = { success: false, finalText: "" };
@@ -349,6 +404,7 @@ async function driveTurn(sessionId: string, abortController: AbortController, st
       });
     }
   } finally {
+    markSeen(sessionId, outcome, abortController.signal.aborted);
     runningTurns.delete(sessionId);
     eventHub.publish({ type: "agent_status", sessionId, text: null });
     secretInput.cancelSession(sessionId);
@@ -436,11 +492,15 @@ export const agentRuntime = {
       sessionStore.update(sessionId, { title: provisionalTitle });
       eventHub.publish({ type: "sessions_changed", projectId: project.id });
     }
+    const { resumeSessionId, handover, switched } = switchProgram(sessionId, backend.id);
+    if (switched) persistAndPublish(sessionId, { kind: "notice", text: handover ? t("Weiter mit {0} – der bisherige Verlauf wird übergeben", backend.name) : t("Weiter mit {0}", backend.name) });
     const userChatItem = persistAndPublish(sessionId, { kind: "user_text", text, ...(attachments.length ? { attachments } : {}) });
     if (session.forkOriginSessionId && !session.forkItemId) sessionStore.update(sessionId, { forkItemId: userChatItem.id });
     // A version created by editing a message picks the conversation up at the point before that message.
-    const pendingFork = session.agentSessionId ? null : session.pendingFork;
-    if (session.backendId !== backend.id) sessionStore.update(sessionId, { backendId: backend.id });
+    const pendingFork = !resumeSessionId && forksItself(session, backend.id) ? session.pendingFork : null;
+    // Claude Code knows its own slash commands; the others get them expanded. With a history in front, Claude
+    // no longer sees the command at the start of the message, so it is expanded for it as well.
+    const messageText = backend.id !== "claude-code" || handover ? agentExtensions.expandSlashCommand(text, context.location) : text;
 
     registerBackgroundTurns();
     const abortController = new AbortController();
@@ -448,10 +508,10 @@ export const agentRuntime = {
       backend.runTurn({
         ...context,
         effort: backend.capabilities.effort ? effort : undefined,
-        promptText: `${pendingFork?.mode === "transcript" ? `${pendingFork.transcript}\n\n${text}` : text}${mentionHintFor(project.id, text, session.agentId)}`,
+        promptText: `${handover ? `${handover}\n\n` : ""}${messageText}${mentionHintFor(project.id, text, session.agentId)}`,
         attachments,
         userMessageId: userChatItem.id,
-        resumeSessionId: session.agentSessionId,
+        resumeSessionId,
         pendingFork,
         signal: abortController.signal,
         keepAlive: role === "chat",
@@ -508,10 +568,13 @@ export const agentRuntime = {
     if (runningTurns.has(sessionId)) throw new Error(t("In dieser Session läuft bereits ein Durchlauf"));
     const session = sessionStore.get(sessionId);
     if (!session) throw new Error(t("Session nicht gefunden"));
-    const backend = agentBackends.get(normalizeBackendId(session.backendId));
-    if (!backend.rewindFiles) throw new Error(t("{0} kann Dateien nicht zurücksetzen", backend.name));
-    const { context } = await turnContextFor(sessionId, "default");
-    const rewindResult = await backend.rewindFiles(context, userItemId, dryRun);
+    let rewindResult: RewindResult | null = rewindFileCheckpoints(sessionId, userItemId, dryRun);
+    if (!rewindResult) {
+      // Messages from before Harnold kept checkpoints: Claude Code has its own.
+      const backend = agentBackends.get(normalizeBackendId(session.backendId));
+      if (backend.rewindFiles) rewindResult = await backend.rewindFiles((await turnContextFor(sessionId, "default", undefined, session.backendId)).context, userItemId, dryRun);
+      else rewindResult = { canRewind: false, error: t("Für diese Nachricht gibt es keine Datei-Sicherung.") };
+    }
     if (!dryRun && rewindResult.canRewind) persistAndPublish(sessionId, { kind: "notice", text: t("Dateien auf den Stand vor dieser Nachricht zurückgesetzt") });
     return rewindResult;
   },
@@ -529,8 +592,8 @@ export const agentRuntime = {
   },
 
   /** Throws a friendly error when the agent program of this session cannot run (not installed / signed in). */
-  async assertReady(sessionId: string): Promise<void> {
-    await agentBackends.get(backendIdFor(sessionId, null, defaultAgentRole)).assertReady();
+  async assertReady(sessionId: string, requestedBackendId?: string | null): Promise<void> {
+    await agentBackends.get(backendIdFor(sessionId, requestedBackendId, defaultAgentRole)).assertReady();
   },
 
   queueFor(sessionId: string): QueuedMessage[] {
@@ -538,11 +601,14 @@ export const agentRuntime = {
   },
 
   /** Sends the message into the running turn when the agent program can take it (Claude Code); false = queue it. */
-  steer({ sessionId, text, attachments = [] }: TurnRequest): boolean {
+  steer({ sessionId, text, attachments = [], backendId }: TurnRequest): boolean {
     if (!runningTurns.has(sessionId)) return false;
     const session = sessionStore.get(sessionId);
     const project = session && projectStore.get(session.projectId);
     if (!session || !project) return false;
+    // Picked another program meanwhile: the message waits and goes to that one.
+    const wantedBackendId = normalizeBackendId(backendId) ?? normalizeBackendId(session.pickedBackendId);
+    if (wantedBackendId && wantedBackendId !== session.backendId) return false;
     const backend = agentBackends.get(normalizeBackendId(session.backendId));
     const userMessageId = randomUUID();
     if (!backend.steer?.(sessionId, { project, promptText: `${text}${mentionHintFor(project.id, text, session.agentId)}`, attachments, userMessageId })) return false;

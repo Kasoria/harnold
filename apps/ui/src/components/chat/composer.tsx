@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, FileUp, Folder, FolderPlus, Loader2, Mic, Paperclip, Square, Volume2, VolumeX, X } from "lucide-react";
 import { startSystemSpeech, type SystemSpeechSession } from "@/lib/system-speech";
-import type { AgentCommand, Attachment, EffortLevel, PermissionMode, TeamAgent } from "@/types";
+import type { AgentCommand, Attachment, EffortLevel, PermissionMode, TeamAgent, AgentBackendId, BackendStatus } from "@/types";
 import { AttachmentChip } from "./attachment-views";
 import { api } from "@/api";
 import { cn, isActionEnter } from "@/lib/utils";
@@ -12,7 +12,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { safeStorage } from "@/lib/storage";
 import { useVoiceRecorder } from "@/hooks/use-voice-recorder";
 import { permissionModeOptions } from "@/components/form-field";
-import { getAgentModels, ModelEffortPicker, useAgentModels, type InheritedModel } from "@/components/model-select";
+import { ModelEffortPicker, type InheritedModel } from "@/components/model-select";
+import { useAgentBackends } from "@/lib/agent-backends";
+import { modelsForBackendNow, useAgentModelSources } from "@/lib/model-sources";
 import { t } from "@/lib/i18n";
 
 /** Phones/tablets (no hover, coarse pointer): on-screen keyboard. */
@@ -44,22 +46,22 @@ function parseCommand(text: string): { name: string; commandArguments: string } 
 
 type ComposerProps = {
   /** Model used when none is picked here (environment or settings). */
-  inheritedModel: InheritedModel;
+  inheritedModel: InheritedModel & { backendId: AgentBackendId | null };
+  /** Program picked for this conversation (null = none). */
+  pickedBackendId: AgentBackendId | null;
+  /** The team member's program (null = the inherited one). */
+  currentBackendId: AgentBackendId | null;
   /** Identifies the conversation (session id, or the project while none exists yet): draft and model belong to it, not to the composer. */
   draftKey: string;
   /** Model saved for this conversation ("" = inherited). */
   sessionModel: string;
-  /** The user picked another model for this conversation. */
-  onModelChange: (model: string) => void;
+  /** The user picked another model (and with it maybe another program) for this conversation. */
+  onModelChange: (model: string, backendId: AgentBackendId | null) => void;
   placeholder: string;
   projectId: string;
   /** Session-level commands (/clear, /new, /rename, /move); returns false when it is not one. */
   onSessionCommand: (commandName: string, commandArguments: string) => boolean;
   running: boolean;
-  /** The agent takes messages into the running turn (otherwise they are queued). */
-  canSteer?: boolean;
-  /** The agent program supports an effort level (Claude Code). */
-  canChooseEffort?: boolean;
   insertion: { text: string; nonce: number } | null;
   /** Files dropped anywhere on the chat; attached like files picked here. */
   droppedFiles: { files: File[]; nonce: number } | null;
@@ -69,7 +71,7 @@ type ComposerProps = {
   ttsReady: boolean;
   readAloud: boolean;
   onReadAloudChange: (readAloud: boolean) => void;
-  onSend: (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel) => void;
+  onSend: (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel, backendId?: AgentBackendId) => void;
   onInterrupt: () => void;
   onError: (unknownError: unknown) => void;
   /** Team members of the project; "@" lists them, a mention hands the message to them. */
@@ -77,7 +79,7 @@ type ComposerProps = {
   /** Left side of the row under the input (e.g. project quick select). */
   footerStart?: React.ReactNode;
   /** Context window indicator; gets the model picked here (window size depends on it). */
-  contextIndicator?: (model: string) => React.ReactNode;
+  contextIndicator?: (model: string, backend: BackendStatus | null) => React.ReactNode;
   /** Local folders added to this chat; without onAddDirectory the option is hidden (no session yet). */
   directories?: string[];
   onAddDirectory?: () => void;
@@ -129,13 +131,24 @@ export function Composer(props: ComposerProps) {
   );
   // "" = inherited model.
   const [pickedModel, setPickedModel] = useState(props.sessionModel);
-  const setModel = (nextModel: string) => {
+  const [pickedBackendId, setPickedBackendId] = useState(props.pickedBackendId);
+  const setModel = (nextModel: string, nextBackendId: AgentBackendId | null) => {
     setPickedModel(nextModel);
-    props.onModelChange(nextModel);
+    setPickedBackendId(nextBackendId);
+    props.onModelChange(nextModel, nextBackendId);
   };
+  const backendsView = useAgentBackends();
+  useAgentModelSources();
+  const backendId = pickedBackendId ?? props.currentBackendId ?? props.inheritedModel.backendId;
+  const backend = backendsView?.backends.find((candidate) => candidate.id === backendId) ?? null;
+  // Every program that is ready to use, plus the current one.
+  const modelGroups = (backendsView?.backends ?? [])
+    .filter((candidate) => candidate.ready || candidate.id === backendId)
+    .map((candidate) => ({ backendId: candidate.id, name: candidate.name, defaultModel: candidate.defaultModel ?? "", models: modelsForBackendNow(candidate.id) }));
   // A model of another provider (switched in the meantime) falls back to the inherited one.
-  const availableModels = useAgentModels();
-  const model = availableModels.some((availableModel) => availableModel.value === pickedModel) ? pickedModel : "";
+  const model = modelsForBackendNow(backendId).some((availableModel) => availableModel.value === pickedModel) ? pickedModel : "";
+  const canSteer = Boolean(backend?.capabilities.steering);
+  const canChooseEffort = Boolean(backend?.capabilities.effort);
   const [transcribing, setTranscribing] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const voiceRecorder = useVoiceRecorder();
@@ -175,6 +188,13 @@ export function Composer(props: ComposerProps) {
     setComposerText(drafts.get(props.draftKey) ?? "");
     setPendingAttachments([]);
     setPickedModel(props.sessionModel);
+    setPickedBackendId(props.pickedBackendId);
+  }
+  // The pick can change elsewhere (the settings replace it): follow it.
+  const [shownPickedBackendId, setShownPickedBackendId] = useState(props.pickedBackendId);
+  if (shownPickedBackendId !== props.pickedBackendId) {
+    setShownPickedBackendId(props.pickedBackendId);
+    setPickedBackendId(props.pickedBackendId);
   }
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [caretPosition, setCaretPosition] = useState(0);
@@ -238,8 +258,8 @@ export function Composer(props: ComposerProps) {
   const commandMenuOpen = commandQuery !== null && !commandMenuDismissed;
 
   useEffect(() => {
-    if (commandMenuOpen) api.listAgentCommands(props.projectId).then(setAgentCommandList).catch(() => setAgentCommandList([]));
-  }, [commandMenuOpen, props.projectId]);
+    if (commandMenuOpen) api.listAgentCommands(props.projectId, backendId).then(setAgentCommandList).catch(() => setAgentCommandList([]));
+  }, [commandMenuOpen, props.projectId, backendId]);
 
   const matchingCommands = useMemo(() => {
     if (commandQuery === null) return [];
@@ -287,7 +307,7 @@ export function Composer(props: ComposerProps) {
   /** "" = the model's default effort. */
   const [effort, setEffort] = useState<EffortLevel | "">((safeStorage.getItem("harnold.effort") as EffortLevel | null) ?? "");
   useEffect(() => safeStorage.setItem("harnold.effort", effort), [effort]);
-  const chosenEffort = props.canChooseEffort && effort ? effort : undefined;
+  const chosenEffort = canChooseEffort && effort ? effort : undefined;
   // The agent switched the mode (plan approved → edits automatic or one by one).
   useEffect(() => {
     const followAgentMode = (event: Event) => setPermissionMode((event as CustomEvent<PermissionMode>).detail);
@@ -332,13 +352,16 @@ export function Composer(props: ComposerProps) {
     }
     if (name === "model") {
       const wantedModel = commandArguments.toLowerCase();
-      const agentModels = getAgentModels();
+      // The current program's models first, then the others'.
+      const agentModels = [...modelGroups]
+        .sort((first, second) => Number(second.backendId === backendId) - Number(first.backendId === backendId))
+        .flatMap((group) => group.models.map((agentModel) => ({ ...agentModel, backendId: group.backendId })));
       const matchedModel = agentModels.find((agentModel) => agentModel.value.includes(wantedModel) || agentModel.label.toLowerCase().includes(wantedModel));
       if (!wantedModel || !matchedModel) {
         props.onError(new Error(t("Modell: {0}", agentModels.map((agentModel) => agentModel.label).join(", "))));
         return true;
       }
-      setModel(matchedModel.value);
+      setModel(matchedModel.value, matchedModel.backendId);
       return true;
     }
     return props.onSessionCommand(name, commandArguments);
@@ -363,7 +386,7 @@ export function Composer(props: ComposerProps) {
       return;
     }
     if (!canSend) return;
-    props.onSend(text, permissionMode, model || undefined, readyAttachments, chosenEffort);
+    props.onSend(text, permissionMode, model || undefined, readyAttachments, chosenEffort, pickedBackendId ?? undefined);
     resetComposer();
   };
 
@@ -371,7 +394,7 @@ export function Composer(props: ComposerProps) {
   const sendWhatWasSaid = async () => {
     const text = (await stopListening()).trim();
     if (!text && !readyAttachments.length) return;
-    props.onSend(text, permissionMode, model || undefined, readyAttachments, chosenEffort);
+    props.onSend(text, permissionMode, model || undefined, readyAttachments, chosenEffort, pickedBackendId ?? undefined);
     resetComposer();
   };
 
@@ -384,7 +407,7 @@ export function Composer(props: ComposerProps) {
     const text = `/${command.name}`;
     if (runLocalCommand(text)) setComposerText("");
     else if (!props.running) {
-      props.onSend(text, permissionMode, model || undefined, undefined, chosenEffort);
+      props.onSend(text, permissionMode, model || undefined, undefined, chosenEffort, pickedBackendId ?? undefined);
       setComposerText("");
     } else setComposerText(text);
   };
@@ -712,11 +735,11 @@ export function Composer(props: ComposerProps) {
             canSend && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button size="icon" className="size-8 shrink-0 rounded-full max-md:size-9" onClick={submit} aria-label={props.canSteer ? t("Nachschieben") : t("Einreihen")}>
+                  <Button size="icon" className="size-8 shrink-0 rounded-full max-md:size-9" onClick={submit} aria-label={canSteer ? t("Nachschieben") : t("Einreihen")}>
                     <ArrowUp className="size-4" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{props.canSteer ? t("Nachschieben – der Agent liest es nach seinem aktuellen Schritt") : t("Einreihen – startet nach dem laufenden Durchlauf")}</TooltipContent>
+                <TooltipContent>{canSteer ? t("Nachschieben – der Agent liest es nach seinem aktuellen Schritt") : t("Einreihen – startet nach dem laufenden Durchlauf")}</TooltipContent>
               </Tooltip>
             )
           ) : (
@@ -751,13 +774,15 @@ export function Composer(props: ComposerProps) {
             <TooltipContent>{t("Antworten automatisch vorlesen")}</TooltipContent>
           </Tooltip>
         )}
-        {props.contextIndicator?.(model)}
+        {props.contextIndicator?.(model, backend)}
         <ModelEffortPicker
+          groups={modelGroups}
+          backendId={backendId}
           value={model}
           onChange={setModel}
           inherited={props.inheritedModel}
           effort={effort}
-          onEffortChange={props.canChooseEffort ? setEffort : undefined}
+          onEffortChange={canChooseEffort ? setEffort : undefined}
         />
         <Select value={permissionMode} onValueChange={(value) => setPermissionMode(value as PermissionMode)}>
           <SelectTrigger size="sm" className="h-7 border-0 bg-transparent text-[12px] shadow-none hover:bg-foreground/5">

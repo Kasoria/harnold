@@ -6,7 +6,7 @@ import { openPermissionPip, permissionPipSupported } from "@/lib/permission-pip"
 import { BackgroundTasksBar, TodoPanel, todosFromChat } from "@/components/chat/agent-progress";
 import { ArrowDown, ArrowRightLeft, Clock, CornerDownLeft, Eraser, Layers, Loader2, MoreHorizontal, PanelRight, Paperclip, Pencil, Square, SquarePen, Trash2, Users, Volume2 } from "lucide-react";
 import { MobileNavButton } from "@/lib/mobile";
-import type { BackgroundTask, EffortLevel, TeamAgent, Attachment, ChatItem, QueuedMessage, Environment, PermissionAnswer, PermissionMode, PermissionRequest, Project, Session } from "@/types";
+import type { BackgroundTask, EffortLevel, TeamAgent, Attachment, ChatItem, QueuedMessage, Environment, PermissionAnswer, PermissionMode, PermissionRequest, Project, Session, AgentBackendId } from "@/types";
 import { cn, isActionEnter } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -68,12 +68,12 @@ type ChatPaneProps = {
   composerInsertion: { text: string; nonce: number } | null;
   workspaceOpen: boolean;
   onOpenWorkspace: () => void;
-  onSend: (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel) => void;
+  onSend: (text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel, backendId?: AgentBackendId) => void;
   /** Saves the model picked in the composer on the open session (no-op while there is none). */
   /** Saves a requested secret ("" = skipped); the value goes to the core only. */
   onSubmitSecret: (requestId: string, value: string) => void;
-  onSessionModelChange: (model: string) => void;
-  inheritedModel: InheritedModel;
+  onSessionModelChange: (model: string, backendId: AgentBackendId | null) => void;
+  inheritedModel: InheritedModel & { backendId: AgentBackendId | null };
   onInterrupt: () => void;
   onAnswerPermission: (requestId: string, answer: PermissionAnswer) => void;
   onDeleteSession: () => void;
@@ -670,12 +670,12 @@ export function ChatPane(props: ChatPaneProps) {
             <Composer
               placeholder={t("Nachricht an {0} …", props.project.name)}
               running={running}
-              canSteer={Boolean(sessionBackend?.capabilities.steering)}
-              canChooseEffort={Boolean(sessionBackend?.capabilities.effort)}
+              pickedBackendId={props.session?.pickedBackendId ?? null}
+              currentBackendId={props.teamAgents.find((agent) => agent.id === props.session?.agentId)?.backendId ?? null}
               inheritedModel={props.inheritedModel}
               draftKey={props.session?.id ?? `project:${props.project.id}`}
               sessionModel={props.session?.model ?? ""}
-              onModelChange={(nextModel) => props.onSessionModelChange(nextModel)}
+              onModelChange={props.onSessionModelChange}
               insertion={props.composerInsertion}
               droppedFiles={droppedFiles}
               sttMode={props.sttMode}
@@ -692,16 +692,16 @@ export function ChatPane(props: ChatPaneProps) {
               teamAgents={props.teamAgents}
               onInterrupt={props.onInterrupt}
               onError={props.onError}
-              contextIndicator={(composerModel) =>
+              contextIndicator={(composerModel, composerBackend) =>
                 <ContextIndicator
                   sessionId={props.session?.id ?? null}
                   model={composerModel}
                   contextTokens={contextTokens}
                   contextWindow={lastTurnContext?.contextWindow ?? null}
                   running={running}
-                  onCompact={() => props.onSend("/compact", "default", composerModel || undefined)}
+                  onCompact={() => props.onSend("/compact", "default", composerModel || undefined, undefined, undefined, composerBackend?.id)}
                   projectId={props.project?.id ?? ""}
-                  hasBreakdown={sessionBackend?.capabilities.contextBreakdown ?? true}
+                  hasBreakdown={composerBackend?.capabilities.contextBreakdown ?? true}
                 />
               }
               directories={props.session?.directories}

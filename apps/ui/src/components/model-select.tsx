@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { Fragment, useSyncExternalStore } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import type { AgentBackendId, CodexStatus, CustomProvider, EffortLevel, ProvidersView } from "@/types";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -120,21 +120,30 @@ function PickerItem(props: { selected: boolean; onSelect: () => void; children: 
   );
 }
 
+/** One agent program with the models it offers. */
+export type ModelGroup = { backendId: AgentBackendId; name: string; defaultModel: string; models: ModelOption[] };
+
 /**
- * Model and effort in one picker (composer). The trigger shows "Opus 5.5 · hoch"; the effort part
- * only exists when the agent program supports it (onEffortChange set).
+ * Program, model and effort in one picker (composer). Picking a model of another program switches the conversation
+ * to it; the history goes along. The effort part only exists when the program supports it (onEffortChange set).
  */
 export function ModelEffortPicker(props: {
+  groups: ModelGroup[];
+  backendId: AgentBackendId | null;
+  /** "" = the inherited model, or the program's default. */
   value: string;
-  onChange: (model: string) => void;
-  inherited?: InheritedModel;
+  onChange: (model: string, backendId: AgentBackendId | null) => void;
+  inherited?: InheritedModel & { backendId: AgentBackendId | null };
   effort: EffortLevel | "";
   onEffortChange?: (effort: EffortLevel | "") => void;
 }) {
-  const models = useAgentModels();
-  const displayedModel = props.value || props.inherited?.model || models[0]?.value || "";
-  const modelName = models.find((model) => model.value === displayedModel)?.label ?? modelLabel(displayedModel);
+  const group = props.groups.find((candidate) => candidate.backendId === props.backendId);
+  const usesInherited = Boolean(props.inherited && !props.value && props.inherited.backendId === props.backendId);
+  const inheritedFits = !group || group.models.some((model) => model.value === props.inherited?.model);
+  const displayedModel = props.value || (usesInherited && inheritedFits ? props.inherited!.model : group?.defaultModel) || "";
+  const modelName = group?.models.find((model) => model.value === displayedModel)?.label ?? modelLabel(displayedModel);
   const effortName = props.onEffortChange && props.effort ? effortChoices.find((choice) => choice.value === props.effort)?.label : null;
+  const inheritedGroup = props.groups.find((candidate) => candidate.backendId === props.inherited?.backendId);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -148,17 +157,26 @@ export function ModelEffortPicker(props: {
           <ChevronDown className="size-3.5 shrink-0 opacity-50" />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-60">
-        <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">{t("Modell")}</DropdownMenuLabel>
+      <DropdownMenuContent align="end" className="max-h-[min(70vh,32rem)] w-64 overflow-y-auto">
         {props.inherited && (
-          <PickerItem selected={!props.value} onSelect={() => props.onChange("")}>
-            {modelLabel(props.inherited.model)} <span className="text-muted-foreground">· {props.inherited.source}</span>
+          <PickerItem selected={usesInherited} onSelect={() => props.onChange("", props.inherited!.backendId)}>
+            {modelLabel(inheritedGroup && !inheritedGroup.models.some((model) => model.value === props.inherited!.model) ? inheritedGroup.defaultModel : props.inherited.model)}{" "}
+            <span className="text-muted-foreground">· {props.inherited.source}</span>
           </PickerItem>
         )}
-        {models.map((model) => (
-          <PickerItem key={model.value} selected={props.value === model.value || (!props.value && !props.inherited && model.value === displayedModel)} onSelect={() => props.onChange(model.value)}>
-            {model.label}
-          </PickerItem>
+        {props.groups.map((candidate) => (
+          <Fragment key={candidate.backendId}>
+            <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">{props.groups.length > 1 ? candidate.name : t("Modell")}</DropdownMenuLabel>
+            {candidate.models.map((model) => (
+              <PickerItem
+                key={model.value}
+                selected={candidate.backendId === props.backendId && (props.value === model.value || (!props.value && !usesInherited && model.value === displayedModel))}
+                onSelect={() => props.onChange(model.value, candidate.backendId)}
+              >
+                {model.label}
+              </PickerItem>
+            ))}
+          </Fragment>
         ))}
         {props.onEffortChange && (
           <>

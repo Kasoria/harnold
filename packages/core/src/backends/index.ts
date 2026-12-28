@@ -1,5 +1,6 @@
 import { agentBackendSettings, defaultAgentBackendId, type AgentBackendId } from "../agent-backend-settings.ts";
 import { eventHub } from "../events.ts";
+import { sessionStore } from "../db.ts";
 import { claudeCodeBackend } from "./claude-code.ts";
 import { codexBackend } from "./codex.ts";
 import { nativeBackend } from "./native/index.ts";
@@ -16,11 +17,12 @@ export const agentBackends = {
   list: (): AgentBackend[] => Object.values(backends),
 
   async view(forceRefresh = false): Promise<AgentBackendsView> {
-    return { activeId: agentBackendSettings.read(), backends: await Promise.all(Object.values(backends).map((backend) => backend.status(forceRefresh))) };
+    return { activeId: agentBackendSettings.read(), backends: await Promise.all(Object.values(backends).map(async (backend) => ({ ...(await backend.status(forceRefresh)), defaultModel: backend.defaultModel() }))) };
   },
 
   setActive(backendId: AgentBackendId): void {
     agentBackendSettings.write(backendId);
+    sessionStore.clearPickedBackends();
     eventHub.publish({ type: "claude_auth_changed" });
   },
 };

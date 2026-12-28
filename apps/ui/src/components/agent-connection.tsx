@@ -157,7 +157,7 @@ function CodexPanel(props: { codex: CodexStatus | null; onChange: (codex: CodexS
           </Button>
         </div>
       )}
-      <p className="text-[12px] text-muted-foreground">{t("Codex fragt nicht einzeln nach: Die Berechtigung bestimmt, wie weit die Sandbox reicht (Planen = nur lesen, Fragen/Edits = Projektordner, Alles erlauben = ohne Sandbox).")}</p>
+      <p className="text-[12px] text-muted-foreground">{t("Die Berechtigungen gelten wie bei Claude: Harnold fragt vor Befehlen, Dateiänderungen und MCP-Tools. Codex’ eigene Sandbox wird nicht verwendet.")}</p>
       <AgentRuntimeSection runtime={codex.runtime} onRecheck={async () => onChange(await api.readCodexStatus(true))} onError={onError} />
     </div>
   );
@@ -259,7 +259,7 @@ export function AgentConnection(props: AgentConnectionProps) {
 
       {shownBackend && shownBackend.id !== backends.activeId && (
         <div className="flex items-center gap-3 rounded-xl border px-4 py-3">
-          <span className="flex-1 text-[13px] text-muted-foreground">{t("{0} ist nicht der aktive Agent. Neue Chats nutzen ihn erst danach.", shownBackend.name)}</span>
+          <span className="flex-1 text-[13px] text-muted-foreground">{t("{0} ist nicht der Standard. Neue Chats starten erst danach damit – im Chat wechselst du jederzeit über die Modellauswahl.", shownBackend.name)}</span>
           <Button size="sm" disabled={busy || !shownBackend.ready} onClick={() => void activate(shownBackend.id)}>
             {t("Verwenden")}
           </Button>

@@ -132,9 +132,9 @@ export const api = {
   cancelTransferJob: () => request<TransferJob>("DELETE", "/api/migration/job"),
   revealExport: () => request<{ ok: true }>("POST", "/api/migration/export/reveal"),
   exportFileUrl: () => `${coreBaseUrl}/api/migration/export/file${accessToken ? `?token=${encodeURIComponent(accessToken)}` : ""}`,
-  updateSession: (sessionId: string, changes: { title?: string; projectId?: string; directories?: string[]; model?: string | null }) => request<{ ok: true; deferred: boolean }>("PATCH", `/api/sessions/${sessionId}`, changes),
+  updateSession: (sessionId: string, changes: { title?: string; projectId?: string; directories?: string[]; model?: string | null; backendId?: AgentBackendId | null }) => request<{ ok: true; deferred: boolean }>("PATCH", `/api/sessions/${sessionId}`, changes),
   clearSession: (sessionId: string) => request<{ ok: true }>("POST", `/api/sessions/${sessionId}/clear`),
-  listAgentCommands: (projectId: string) => request<AgentCommand[]>("GET", `/api/projects/${projectId}/commands`),
+  listAgentCommands: (projectId: string, backendId?: AgentBackendId | null) => request<AgentCommand[]>("GET", `/api/projects/${projectId}/commands${backendId ? `?backend=${backendId}` : ""}`),
   readToday: () => request<TodayOverview>("GET", "/api/today"),
   listProjects: () => request<Project[]>("GET", "/api/projects"),
   createProject: (name: string, path?: string, environmentId?: string | null) => request<Project>("POST", "/api/projects", { name, path, environmentId }),
@@ -171,8 +171,8 @@ export const api = {
   deleteTeamAgent: (agentId: string) => request<{ ok: true }>("DELETE", `/api/team/${agentId}`),
   deleteSession: (sessionId: string, deleteFiles = false) => request("DELETE", `/api/sessions/${sessionId}${deleteFiles ? "?deleteFiles=1" : ""}`),
   listChatItems: (sessionId: string) => request<ChatItem[]>("GET", `/api/sessions/${sessionId}/items`),
-  sendMessage: (sessionId: string, text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel) =>
-    request("POST", `/api/sessions/${sessionId}/messages`, { text, permissionMode, model: model || undefined, effort, attachments: attachments?.length ? attachments : undefined }),
+  sendMessage: (sessionId: string, text: string, permissionMode: PermissionMode, model?: string, attachments?: Attachment[], effort?: EffortLevel, backendId?: AgentBackendId) =>
+    request("POST", `/api/sessions/${sessionId}/messages`, { text, permissionMode, model: model || undefined, effort, backendId, attachments: attachments?.length ? attachments : undefined }),
   /** Uploads files for a chat message (multipart). */
   uploadAttachments: async (projectId: string, files: File[]): Promise<Attachment[]> => {
     const formData = new FormData();

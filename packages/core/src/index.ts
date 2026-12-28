@@ -20,7 +20,6 @@ import { agentRuntime } from "./agent.ts";
 import { secretInput } from "./secret-input.ts";
 import { sessionActions } from "./session-actions.ts";
 import { agentCommands } from "./slash-commands.ts";
-import { agentExtensions } from "./agent-extensions.ts";
 import { readFileTree, resolveInsideProject, unwatchProject, watchProject } from "./files.ts";
 import { canvasDocumentSchema, readCanvas, writeCanvas } from "./canvas.ts";
 import { nextRunOf, runTask, scheduleTask, startScheduler, taskStore, unscheduleTask } from "./tasks.ts";
@@ -70,6 +69,7 @@ import { registerRightsRoutes } from "./auth/rights-routes.ts";
 import { canReceiveEvent } from "./auth/event-filter.ts";
 import type { Context } from "hono";
 
+const backendIdSchema = z.enum(["claude-code", "codex", "native"]);
 const app = new Hono<AuthEnv>();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
@@ -534,7 +534,7 @@ app.delete("/api/sessions/:sessionId", (context) => {
 
 app.patch("/api/sessions/:sessionId", async (context) => {
   const body = z
-    .object({ title: z.string().min(1).optional(), projectId: z.string().optional(), agentId: z.string().nullable().optional(), directories: z.array(z.string().trim().min(1)).max(20).optional(), model: z.string().nullable().optional() })
+    .object({ title: z.string().min(1).optional(), projectId: z.string().optional(), agentId: z.string().nullable().optional(), directories: z.array(z.string().trim().min(1)).max(20).optional(), model: z.string().nullable().optional(), backendId: backendIdSchema.nullable().optional() })
     .parse(await context.req.json());
   const sessionId = context.req.param("sessionId");
   const access = accessOf(context);
@@ -549,10 +549,10 @@ app.patch("/api/sessions/:sessionId", async (context) => {
     sessionStore.update(sessionId, { directories: chatDirectories(body.directories) });
     eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
   }
-  if (body.model !== undefined) {
+  if (body.model !== undefined || body.backendId !== undefined) {
     const session = sessionStore.get(sessionId);
     if (!session) throw new Error(t("Session nicht gefunden"));
-    sessionStore.update(sessionId, { model: body.model || null });
+    sessionStore.update(sessionId, { ...(body.model !== undefined ? { model: body.model || null } : {}), ...(body.backendId !== undefined ? { pickedBackendId: body.backendId } : {}) });
     eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
   }
   if (body.agentId !== undefined) {
@@ -560,7 +560,8 @@ app.patch("/api/sessions/:sessionId", async (context) => {
     if (!session) throw new Error(t("Session nicht gefunden"));
     if (body.agentId && !teamStore.forProject(session.projectId).some((agent) => agent.id === body.agentId)) throw new Error(t("Agent gehört nicht zum Team dieses Projekts"));
     // A different agent = a different persona: the next turn starts a fresh agent context, the timeline stays.
-    sessionStore.update(sessionId, { agentId: body.agentId, agentSessionId: null });
+    if (body.agentId !== session.agentId) sessionStore.resetAgentContext(sessionId);
+    sessionStore.update(sessionId, { agentId: body.agentId });
     eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
   }
   const moveResult = body.projectId ? sessionActions.move(sessionId, body.projectId) : { deferred: false };
@@ -624,13 +625,8 @@ app.post("/api/sessions/:sessionId/clear", (context) => {
 
 app.get("/api/projects/:projectId/commands", (context) => {
   const project = requireProject(context.req.param("projectId"));
-  // Harnold's own agent: the commands and skills it expands itself.
-  if (environmentStore.backendFor(project.id) === "native")
-    return context.json([
-      ...agentExtensions.commands(project).map(({ name, description, argumentHint }) => ({ name, description, argumentHint })),
-      ...agentExtensions.skills(project).map(({ name, description }) => ({ name, description, argumentHint: "" })),
-    ]);
-  return context.json(agentCommands.list(project));
+  const backendId = normalizeBackendId(context.req.query("backend")) ?? environmentStore.backendFor(project.id);
+  return context.json(agentCommands.list(project, backendId));
 });
 
 app.get("/api/sessions/:sessionId/items", (context) => context.json(chatItemStore.list(context.req.param("sessionId"))));
@@ -662,6 +658,7 @@ app.post("/api/sessions/:sessionId/messages", async (context) => {
       text: z.string(),
       permissionMode: permissionModeSchema.default("default"),
       model: z.string().optional(),
+      backendId: backendIdSchema.optional(),
       effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
       attachments: z.array(attachmentSchema).max(20).optional(),
     })
@@ -678,7 +675,7 @@ app.post("/api/sessions/:sessionId/messages", async (context) => {
     if (agentRuntime.steer({ sessionId, ...body })) return context.json({ ok: true, steered: true });
     return context.json({ ok: true, queued: agentRuntime.enqueue({ sessionId, ...body, actingUserId }) });
   }
-  await agentRuntime.assertReady(sessionId); // friendly error when the agent program is missing or not signed in
+  await agentRuntime.assertReady(sessionId, body.backendId); // friendly error when the agent program is missing or not signed in
   void agentRuntime.runTurn({ sessionId, ...body, actingUserId }).catch((turnError) => console.error("[agent]", turnError));
   return context.json({ ok: true });
 });

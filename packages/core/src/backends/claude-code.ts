@@ -5,6 +5,7 @@ import { designSystemsDirectory } from "../design-system.ts";
 import { environmentStore } from "../environments.ts";
 import { environmentMemoryDirectory, memoryConfig } from "../memory.ts";
 import { agentIntegrationOptions } from "../integrations.ts";
+import { recordFileCheckpoint } from "../file-checkpoints.ts";
 import { agentModelSettings, claudeAuth, claudeExecutable } from "../claude-auth.ts";
 import { claudeModels } from "../claude-models.ts";
 import { agentCommands } from "../slash-commands.ts";
@@ -17,6 +18,9 @@ import path from "node:path";
 import { carryClaudeTranscript, sandboxedExecutable } from "../sandbox.ts";
 import { shortTaskName } from "../task-names.ts";
 import { customAutoCompactWindow } from "./auto-compact-window.ts";
+import { agentExtensions } from "../agent-extensions.ts";
+import { externalMcpServers } from "../external-mcp.ts";
+import { config } from "../config.ts";
 import type { AgentBackend, BackgroundTask, EffortLevel, BackgroundTurnHandler, SessionEventHandler, SteerInput, ContextBreakdown, PermissionMode, PermissionSuggestion, TurnContext, TurnEvent, TurnInput } from "./types.ts";
 
 /** Image blocks of an MCP result (base64), so the chat can show them instead of a placeholder. */
@@ -186,6 +190,12 @@ function* eventsFor(projectId: string, agentMessage: SDKMessage, turnTracking: T
 
 const claudeConfigDirectoryOf = (env: NodeJS.ProcessEnv) => env.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
 
+/**
+ * Claude Code reads AGENTS.md only without a CLAUDE.md by default; here both count, like for the other programs.
+ * The second id is what versions before 2.1.285 call the built-in plugin.
+ */
+const agentsFileSettings = Object.fromEntries(["cc-plugin-agents-md@builtin", "agents-md@builtin"].map((pluginId) => [pluginId, { options: { instructionFiles: "claude-md-and-agents-md" } }]));
+
 /** Options a turn and a context check of this session share (same tools, prompt and model, so the numbers match). */
 async function sharedAgentOptions(context: TurnContext): Promise<Options> {
   const { project, sessionId, permissionMode } = context;
@@ -195,6 +205,16 @@ async function sharedAgentOptions(context: TurnContext): Promise<Options> {
   // A getter: the process outlives the turn and may switch modes live.
   const toolServers = createHarnoldToolServers(project, sessionId, () => liveSessions.get(sessionId)?.permissionMode ?? permissionMode);
   const executable = await claudeExecutable();
+  // Skills and commands Claude Code would not find itself, and the MCP servers set up only in Codex.
+  const bridgeDirectory = agentExtensions.claudeBridge(config.dataDirectory, context.location);
+  const otherProgramServers = externalMcpServers({
+    backendId: "claude-code",
+    workingDirectory: context.workingDirectory,
+    projectPath: project.path,
+    variables: context.env,
+    claudeConfigDirectory: context.claudeConfigDirectory,
+    sandboxed: Boolean(context.sandbox),
+  });
   if (context.session.agentSessionId) carryClaudeTranscript(context.session.agentSessionId, context.workingDirectory, claudeConfigDirectoryOf(context.env));
   return {
     // A member's agent: the same program, started inside the Landlock sandbox.
@@ -206,7 +226,7 @@ async function sharedAgentOptions(context: TurnContext): Promise<Options> {
     // All design systems are open to the agent (it may create/link one mid-turn).
     // Plus workspace and environment memory, so the agent can read files stored there.
     // Plus the folders the user added to this chat.
-    additionalDirectories: [designSystemsDirectory, memoryConfig.workspaceDirectory(), ...(projectEnvironment ? [environmentMemoryDirectory(projectEnvironment.id)] : []), ...context.session.directories],
+    additionalDirectories: [designSystemsDirectory, memoryConfig.workspaceDirectory(), ...(projectEnvironment ? [environmentMemoryDirectory(projectEnvironment.id)] : []), ...context.session.directories, ...(bridgeDirectory ? [bridgeDirectory] : [])],
     model: context.model,
     thinking: { type: "adaptive", display: "summarized" },
     permissionMode,
@@ -216,11 +236,31 @@ async function sharedAgentOptions(context: TurnContext): Promise<Options> {
     // Backups before each edit, so files can be restored to the state before any user message.
     enableFileCheckpointing: true,
     systemPrompt: { type: "preset", preset: "claude_code", append: context.systemPromptAppend },
-    mcpServers: { ...integrationOptions.mcpServers, ...toolServers },
+    mcpServers: { ...otherProgramServers, ...integrationOptions.mcpServers, ...toolServers },
     allowedTools: [...harnoldAutoAllowedToolNames, ...integrationOptions.allowedTools],
     skills: integrationOptions.skills,
-    settings: pluginOptions.settings,
+    settings: { ...pluginOptions.settings, pluginConfigs: agentsFileSettings },
     plugins: pluginOptions.plugins,
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "Edit|Write|NotebookEdit",
+          hooks: [
+            async (hookInput) => {
+              const toolInput = (hookInput as { tool_input?: { file_path?: string; notebook_path?: string } }).tool_input;
+              const filePath = toolInput?.file_path ?? toolInput?.notebook_path;
+              const messageId = liveSessions.get(sessionId)?.userMessageId;
+              try {
+                if (filePath && messageId) recordFileCheckpoint({ sessionId, messageId, filePath: path.resolve(context.workingDirectory, filePath), confinedTo: context.location.confinedTo });
+              } catch (checkpointError) {
+                console.error("[claude-code] checkpoint", checkpointError);
+              }
+              return {};
+            },
+          ],
+        },
+      ],
+    },
   };
 }
 
@@ -298,6 +338,8 @@ type LiveSession = {
   backgroundTaskIds: Set<string>;
   /** The process may report init before the first turn listens; handed to that turn. */
   unroutedInit: SDKMessage | null;
+  /** The latest user message: file checkpoints are stored under it. */
+  userMessageId: string;
   /** Replaced by every user turn; background turns ask through the latest one. */
   requestPermission: TurnInput["requestPermission"];
   idleTimer?: NodeJS.Timeout;
@@ -535,6 +577,7 @@ async function liveSessionFor(input: TurnInput): Promise<LiveSession> {
     settingsLocation: { workingDirectory: input.workingDirectory, env: input.env },
     activeTurn: null,
     backgroundTaskIds: new Set<string>(),
+    userMessageId: input.userMessageId,
     requestPermission: input.requestPermission,
     unroutedInit: null,
     lastUsedAt: Date.now(),
@@ -615,6 +658,7 @@ export const claudeCodeBackend: AgentBackend = {
     if (liveSession.activeTurn) throw new Error("In dieser Session läuft bereits ein Durchlauf");
     clearTimeout(liveSession.idleTimer);
     liveSession.lastUsedAt = Date.now();
+    liveSession.userMessageId = input.userMessageId;
     liveSession.requestPermission = input.requestPermission;
     if (liveSession.permissionMode !== input.permissionMode) {
       await liveSession.agentQuery.setPermissionMode(input.permissionMode);
@@ -688,6 +732,7 @@ export const claudeCodeBackend: AgentBackend = {
     const liveSession = liveSessions.get(sessionId);
     if (!liveSession || liveSession.closed || !liveSession.activeTurn) return false;
     // Claude Code folds it into the running turn after the current step (or runs it right after).
+    liveSession.userMessageId = steerInput.userMessageId;
     liveSession.input.push(userMessageFor(steerInput));
     return true;
   },

@@ -1,47 +1,101 @@
 import { randomUUID } from "node:crypto";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { Project } from "./db.ts";
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { config } from "./config.ts";
-import { createHarnoldToolServers, harnoldAutoAllowedToolNames } from "./harnold-tools.ts";
+import { connectMcpTools, type McpConnectOptions, type McpToolHandle } from "./backends/native/mcp-tools.ts";
+import { askUserQuestionDefinition } from "./backends/native/tools.ts";
+import type { Project } from "./db.ts";
+import type { PermissionMode, TurnInput } from "./backends/types.ts";
 
 /**
- * Harnold's tools over MCP/HTTP for agent programs that cannot run them in-process (Codex …).
- * Every turn registers a random token; the URL is only valid while the turn runs.
- * Only tools that run without asking are served: these programs have no per-call approval in Harnold.
+ * MCP gateway for agent programs that can't ask before a tool call (Codex): Harnold connects all servers itself
+ * (stdio, HTTP, SSE, OAuth sign-ins, its own tools) and asks the user like Claude Code does before forwarding a call.
+ * Every turn registers a random token; the URLs are only valid while the turn runs.
  */
-type Registration = { project: Project; sessionId: string; permissionMode: string };
+const questionServerName = "harnold_questions";
+type ServedTool = { listed: McpToolHandle["listed"]; call: (input: Record<string, unknown>) => Promise<CallToolResult> };
+type Registration = Map<string, ServedTool[]>;
 const registrations = new Map<string, Registration>();
+/** "Always allow" answers, per conversation. */
+const alwaysAllowedBySession = new Map<string, Set<string>>();
 
-const allowedPairs = new Set(harnoldAutoAllowedToolNames.map((qualifiedName) => qualifiedName.replace(/^mcp__/, "")));
+export type GatewayTurn = {
+  project: Project;
+  sessionId: string;
+  permissionMode: PermissionMode;
+  signal: AbortSignal;
+  requestPermission: TurnInput["requestPermission"];
+} & McpConnectOptions;
 
-type RegisteredToolMap = Record<string, unknown>;
+const textResult = (text: string, isError = false): CallToolResult => ({ content: [{ type: "text", text }], isError });
+
+async function callWithPermission(turn: GatewayTurn, tool: McpToolHandle, input: Record<string, unknown>): Promise<CallToolResult> {
+  const alwaysAllowed = alwaysAllowedBySession.get(turn.sessionId) ?? new Set<string>();
+  let toolInput = input;
+  if (!tool.autoAllow && turn.permissionMode !== "bypassPermissions" && !alwaysAllowed.has(tool.qualifiedName)) {
+    if (turn.permissionMode === "plan") {
+      if (!tool.listed.annotations?.readOnlyHint) return textResult("Im Planungsmodus nicht erlaubt.", true);
+    } else {
+      const decision = await turn.requestPermission(tool.qualifiedName, input, turn.signal, [{ type: "addRules", rules: [{ toolName: tool.qualifiedName }], behavior: "allow", destination: "session" }]);
+      if (decision.behavior === "deny") return textResult(decision.message || "Vom Nutzer abgelehnt.", true);
+      toolInput = decision.updatedInput ?? input;
+      if (decision.updatedPermissions?.length) alwaysAllowedBySession.set(turn.sessionId, alwaysAllowed.add(tool.qualifiedName));
+    }
+  }
+  return tool.callRaw(toolInput, turn.signal);
+}
+
+/** Codex has no question tool of its own that reaches Harnold's UI. */
+function questionTool(turn: GatewayTurn): ServedTool {
+  return {
+    listed: { name: askUserQuestionDefinition.name, description: askUserQuestionDefinition.description, inputSchema: askUserQuestionDefinition.inputSchema as McpToolHandle["listed"]["inputSchema"] },
+    call: async (input) => {
+      const decision = await turn.requestPermission("AskUserQuestion", input, turn.signal);
+      const answers = decision.behavior === "allow" ? ((decision.updatedInput?.answers ?? {}) as Record<string, string>) : {};
+      const lines = Object.entries(answers).map(([question, answer]) => `${question}\n→ ${answer}`);
+      return textResult(lines.length ? lines.join("\n\n") : "Der Nutzer hat die Fragen übersprungen.");
+    },
+  };
+}
 
 export const harnoldMcp = {
-  /** Server name → URL for this turn, plus a release callback for when it ends. */
-  register(project: Project, sessionId: string, permissionMode: string): { servers: Record<string, string>; release: () => void } {
+  /** Connects the turn's servers. Returns server name → URL, what failed, and a callback for when the turn ends. */
+  async open(turn: GatewayTurn): Promise<{ servers: Record<string, string>; warnings: string[]; release: () => Promise<void> }> {
+    const connected = await connectMcpTools(turn.project, turn.sessionId, turn.permissionMode, turn);
+    const registration: Registration = new Map([[questionServerName, [questionTool(turn)]]]);
+    for (const tool of connected.tools) {
+      registration.set(tool.serverName, [...(registration.get(tool.serverName) ?? []), { listed: tool.listed, call: (input) => callWithPermission(turn, tool, input) }]);
+    }
     const token = randomUUID();
-    registrations.set(token, { project, sessionId, permissionMode });
-    const toolServers = createHarnoldToolServers(project, sessionId, permissionMode);
-    const servers = Object.fromEntries(
-      Object.keys(toolServers)
-        // Servers without a single allowed tool (e.g. media: every call costs money) are not offered.
-        .filter((serverName) => [...allowedPairs].some((pair) => pair.startsWith(`${serverName}__`)))
-        .map((serverName) => [serverName, `http://127.0.0.1:${config.port}/mcp/${token}/${serverName}`]),
-    );
-    return { servers, release: () => registrations.delete(token) };
+    registrations.set(token, registration);
+    return {
+      servers: Object.fromEntries([...registration.keys()].map((serverName) => [serverName, `http://127.0.0.1:${config.port}/mcp/${token}/${serverName}`])),
+      warnings: connected.warnings,
+      release: async () => {
+        registrations.delete(token);
+        await connected.close();
+      },
+    };
   },
 
-  /** One stateless MCP request: a fresh server instance (own tool set, own transport) per call. */
+  /** One stateless MCP request: a fresh server instance with its own transport per call. */
   async handle(token: string, serverName: string, request: Request): Promise<Response> {
-    const registration = registrations.get(token);
-    const toolServer = registration && (createHarnoldToolServers(registration.project, registration.sessionId, registration.permissionMode) as unknown as Record<string, { instance: { connect: (transport: unknown) => Promise<void>; _registeredTools?: RegisteredToolMap } }>)[serverName];
-    if (!registration || !toolServer) return new Response("Not found", { status: 404 });
-    const registeredTools = toolServer.instance._registeredTools ?? {};
-    for (const toolName of Object.keys(registeredTools)) {
-      if (!allowedPairs.has(`${serverName}__${toolName}`)) delete registeredTools[toolName];
-    }
+    const tools = registrations.get(token)?.get(serverName);
+    if (!tools) return new Response("Not found", { status: 404 });
+    const server = new Server({ name: serverName, version: "1.0.0" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: tools.map((tool) => tool.listed) }));
+    server.setRequestHandler(CallToolRequestSchema, async (callRequest) => {
+      const tool = tools.find((candidate) => candidate.listed.name === callRequest.params.name);
+      if (!tool) return textResult(`Unbekanntes Werkzeug: ${callRequest.params.name}`, true);
+      try {
+        return await tool.call(callRequest.params.arguments ?? {});
+      } catch (toolError) {
+        return textResult(toolError instanceof Error ? toolError.message : String(toolError), true);
+      }
+    });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    await toolServer.instance.connect(transport);
+    await server.connect(transport);
     return transport.handleRequest(request);
   },
 };

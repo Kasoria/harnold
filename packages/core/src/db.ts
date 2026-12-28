@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { config } from "./config.ts";
+import { eventHub } from "./events.ts";
 
 export const database = new DatabaseSync(config.databasePath);
 database.exec(`
@@ -26,6 +27,13 @@ database.exec(`
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS chat_items_by_session ON chat_items(session_id, created_at);
+  CREATE TABLE IF NOT EXISTS file_checkpoints (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    content BLOB,
+    UNIQUE (session_id, message_id, path)
+  );
 `);
 
 /** Adds columns to existing databases (CREATE TABLE IF NOT EXISTS does not). */
@@ -44,6 +52,10 @@ addColumnIfMissing("sessions", "agent_id", "TEXT");
 addColumnIfMissing("sessions", "task_id", "TEXT");
 addColumnIfMissing("sessions", "mail_inbox_id", "TEXT");
 addColumnIfMissing("sessions", "backend_id", "TEXT");
+/** Threads of the programs used before in this conversation, and the program picked for the next message. */
+addColumnIfMissing("sessions", "agent_threads", "TEXT");
+addColumnIfMissing("sessions", "picked_backend_id", "TEXT");
+addColumnIfMissing("sessions", "context_start_item_id", "TEXT");
 addColumnIfMissing("sessions", "directories", "TEXT");
 addColumnIfMissing("sessions", "model", "TEXT");
 addColumnIfMissing("sessions", "worktree", "TEXT");
@@ -66,19 +78,25 @@ export type Project = { id: string; name: string; path: string; icon: string | n
 
 /** How a forked session's agent picks up the conversation on its first turn. */
 export type PendingFork =
-  | { mode: "resume"; agentSessionId: string; resumeAt: string }
-  /** No agent fork point known (older history): the prior conversation goes into the first prompt. */
-  | { mode: "transcript"; transcript: string };
+  | { mode: "resume"; agentSessionId: string; resumeAt: string; /** Program the thread belongs to (missing = Claude Code). */ backendId?: string };
 
 export type SessionSharing = "private" | "read" | "write";
+
+export type AgentThread = { agentSessionId: string | null; seenItemId?: string };
 
 export type Session = {
   id: string;
   projectId: string;
   title: string;
   agentSessionId: string | null;
-  /** Agent program of this conversation (set on the first turn; its agentSessionId belongs to it). null = not started yet. */
+  /** Agent program of the last turn (agentSessionId belongs to it). null = not started yet. */
   backendId: string | null;
+  /** Program picked in the composer for the next message; null = stay / inherit. */
+  pickedBackendId: string | null;
+  /** Per program: its thread and the last chat item it has seen (see session-handover.ts). */
+  agentThreads: Record<string, AgentThread>;
+  /** After a deliberate fresh start: the history up to this item is not handed to any agent. */
+  contextStartItemId: string | null;
   /** Set on a version created by editing a message: the session/message it is an alternative to. */
   forkOriginSessionId: string | null;
   forkOriginItemId: string | null;
@@ -137,6 +155,8 @@ export type ChatItemPayload =
       /** Agent session + last transcript entry of this turn: where an edited later message forks off. */
       agentSessionId?: string;
       lastChainUuid?: string;
+      /** Program that ran the turn. */
+      backendId?: string;
       /** Tokens in the context window after this turn, and the window size (for the context indicator). */
       contextTokens?: number;
       contextWindow?: number;
@@ -161,6 +181,9 @@ const mapSession = (row: Row): Session => ({
   title: String(row.title),
   agentSessionId: row.agent_session_id ? String(row.agent_session_id) : null,
   backendId: row.backend_id ? String(row.backend_id) : null,
+  pickedBackendId: row.picked_backend_id ? String(row.picked_backend_id) : null,
+  agentThreads: row.agent_threads ? (JSON.parse(String(row.agent_threads)) as Session["agentThreads"]) : {},
+    contextStartItemId: row.context_start_item_id ? String(row.context_start_item_id) : null,
   forkOriginSessionId: row.fork_origin_session_id ? String(row.fork_origin_session_id) : null,
   forkOriginItemId: row.fork_origin_item_id ? String(row.fork_origin_item_id) : null,
   forkItemId: row.fork_item_id ? String(row.fork_item_id) : null,
@@ -243,6 +266,9 @@ export const sessionStore = {
       title,
       agentSessionId: null,
       backendId: null,
+      pickedBackendId: origin?.pickedBackendId ?? null,
+      agentThreads: {},
+      contextStartItemId: null,
       forkOriginSessionId: fork?.originSessionId ?? null,
       forkOriginItemId: fork?.originItemId ?? null,
       forkItemId: null,
@@ -280,18 +306,19 @@ export const sessionStore = {
         now,
         now,
       );
+    if (session.pickedBackendId) database.prepare("UPDATE sessions SET picked_backend_id = ? WHERE id = ?").run(session.pickedBackendId, session.id);
     return session;
   },
   /** `agentSessionId: null` starts a fresh agent context on the next turn. */
   update(
     sessionId: string,
-    changes: { title?: string; agentSessionId?: string | null; projectId?: string; forkItemId?: string; pendingFork?: null; agentId?: string | null; backendId?: string | null; directories?: string[]; model?: string | null; worktree?: SessionWorktree | null },
+    changes: { title?: string; agentSessionId?: string | null; projectId?: string; forkItemId?: string; pendingFork?: null; agentId?: string | null; backendId?: string | null; pickedBackendId?: string | null; agentThreads?: Session["agentThreads"]; contextStartItemId?: string | null; directories?: string[]; model?: string | null; worktree?: SessionWorktree | null },
   ): void {
     const current = sessionStore.get(sessionId);
     if (!current) return;
     const pendingFork = changes.pendingFork === undefined ? current.pendingFork : changes.pendingFork;
     database
-      .prepare("UPDATE sessions SET title = ?, agent_session_id = ?, project_id = ?, fork_item_id = ?, pending_fork = ?, agent_id = ?, backend_id = ?, directories = ?, model = ?, worktree = ?, updated_at = ? WHERE id = ?")
+      .prepare("UPDATE sessions SET title = ?, agent_session_id = ?, project_id = ?, fork_item_id = ?, pending_fork = ?, agent_id = ?, backend_id = ?, picked_backend_id = ?, agent_threads = ?, context_start_item_id = ?, directories = ?, model = ?, worktree = ?, updated_at = ? WHERE id = ?")
       .run(
         changes.title ?? current.title,
         changes.agentSessionId === undefined ? current.agentSessionId : changes.agentSessionId,
@@ -300,12 +327,26 @@ export const sessionStore = {
         pendingFork ? JSON.stringify(pendingFork) : null,
         changes.agentId === undefined ? current.agentId : changes.agentId,
         changes.backendId === undefined ? current.backendId : changes.backendId,
+        changes.pickedBackendId === undefined ? current.pickedBackendId : changes.pickedBackendId,
+        JSON.stringify(changes.agentThreads ?? current.agentThreads),
+        changes.contextStartItemId === undefined ? current.contextStartItemId : changes.contextStartItemId,
         (changes.directories ?? current.directories).length ? JSON.stringify(changes.directories ?? current.directories) : null,
         changes.model === undefined ? current.model : changes.model,
         (changes.worktree === undefined ? current.worktree : changes.worktree) ? JSON.stringify(changes.worktree === undefined ? current.worktree : changes.worktree) : null,
         Date.now(),
         sessionId,
       );
+  },
+  /** A new choice in the settings replaces what was picked in single conversations. */
+  clearPickedBackends(): void {
+    const affected = database.prepare("SELECT DISTINCT project_id FROM sessions WHERE picked_backend_id IS NOT NULL").all();
+    database.prepare("UPDATE sessions SET picked_backend_id = NULL WHERE picked_backend_id IS NOT NULL").run();
+    // Open chats must drop their pick too, or their next message would bring it back.
+    for (const row of affected) eventHub.publish({ type: "sessions_changed", projectId: String(row.project_id) });
+  },
+  /** The next turn starts without any memory of the conversation so far; the timeline stays. */
+  resetAgentContext(sessionId: string): void {
+    sessionStore.update(sessionId, { agentSessionId: null, agentThreads: {}, contextStartItemId: chatItemStore.list(sessionId).at(-1)?.id ?? null });
   },
   /** Sharing of a conversation and all its versions; does not count as activity (updated_at stays). */
   setSharing(sessionId: string, sharing: SessionSharing): void {
@@ -327,6 +368,7 @@ export const sessionStore = {
     const removedSession = sessionStore.get(sessionId);
     if (removedSession) for (const listener of sessionRemovalListeners) listener(removedSession);
     database.prepare("DELETE FROM chat_items WHERE session_id = ?").run(sessionId);
+    database.prepare("DELETE FROM file_checkpoints WHERE session_id = ?").run(sessionId);
     database.prepare("DELETE FROM agent_messages WHERE session_id = ?").run(sessionId);
     database.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
   },
@@ -346,6 +388,7 @@ export const chatItemStore = {
   },
   clear(sessionId: string): void {
     database.prepare("DELETE FROM chat_items WHERE session_id = ?").run(sessionId);
+    database.prepare("DELETE FROM file_checkpoints WHERE session_id = ?").run(sessionId);
   },
   /** itemId: given when the agent program must know it in advance (Claude Code checkpoints by user message id). */
   append(sessionId: string, payload: ChatItemPayload, createdAt = Date.now(), itemId: string = randomUUID()): ChatItem {

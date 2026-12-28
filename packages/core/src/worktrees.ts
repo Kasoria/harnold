@@ -102,7 +102,7 @@ export async function removeSessionWorktree(sessionId: string, options: { delete
   await dropWorktree(session, worktree, options.deleteBranch);
   // Worktree as working directory (repository = project folder): the agent's conversation belongs to that folder and starts fresh.
   const workingDirectoryChanges = worktree.repositoryPath === projectStore.get(session.projectId)?.path;
-  for (const sharingSession of sessionsUsing(worktree.path)) sessionStore.update(sharingSession.id, workingDirectoryChanges ? { worktree: null, agentSessionId: null } : { worktree: null });
+  for (const sharingSession of sessionsUsing(worktree.path)) sessionStore.update(sharingSession.id, workingDirectoryChanges ? { worktree: null, agentSessionId: null, agentThreads: {} } : { worktree: null });
 }
 
 async function dropWorktree(session: Session, worktree: SessionWorktree, deleteBranch: boolean) {

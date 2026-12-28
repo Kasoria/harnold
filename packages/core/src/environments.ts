@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { database, projectStore } from "./db.ts";
+import { database, projectStore, sessionStore } from "./db.ts";
 import { decryptSecret, encryptSecret } from "./secrets.ts";
 import { eventHub } from "./events.ts";
 import { providerStore } from "./providers.ts";
@@ -202,6 +202,7 @@ export const environmentStore = {
       .prepare("UPDATE environments SET name = ?, git_name = ?, git_email = ?, ssh_key_path = ?, secrets = ?, claude_mode = ?, model = ? WHERE id = ?")
       .run(input.name, input.gitName, input.gitEmail, input.sshKeyPath, encryptSecret(JSON.stringify(mergeSecrets(readSecrets(row), input))), input.claudeMode, input.model, environmentId);
     writeProjects(environmentId, input.projectIds);
+    if (row.claude_mode !== input.claudeMode) sessionStore.clearPickedBackends();
     publishChange();
     return environmentStore.get(environmentId);
   },
@@ -298,8 +299,11 @@ export const environmentStore = {
   async agentSetupFor(projectId: string, backendId: AgentBackendId = environmentStore.backendFor(projectId)): Promise<{ env: NodeJS.ProcessEnv; model?: string }> {
     const environment = environmentStore.forProject(projectId);
     const variables = environmentStore.variablesForProject(projectId);
-    // The environment's model only counts for the access it was set up with.
-    const model = backendId === "codex" && environment?.claudeMode !== "backend:codex" ? undefined : environment?.model || undefined;
+    // The environment's access and model only count for the program they were set up for.
+    const mode = environment?.claudeMode ?? "inherit";
+    const otherProgramsAccess =
+      backendId === "claude-code" && (mode.startsWith("backend:") || (mode.startsWith("provider:") && providerStore.get(mode.slice("provider:".length))?.protocol === "openai"));
+    const model = (backendId === "codex" && mode !== "backend:codex") || otherProgramsAccess ? undefined : environment?.model || undefined;
     if (backendId === "native") {
       const env: NodeJS.ProcessEnv = { ...process.env, ...variables };
       if (!providerStore.list().some((provider) => provider.ready && provider.models.length))
@@ -316,7 +320,7 @@ export const environmentStore = {
       await codexAuth.assertReady();
       return { env: { ...codexAuth.agentEnvironment(), ...variables }, model };
     }
-    if (!environment || environment.claudeMode === "inherit") {
+    if (!environment || environment.claudeMode === "inherit" || otherProgramsAccess) {
       await claudeAuth.assertReady();
       const env: NodeJS.ProcessEnv = { ...claudeAuth.agentEnvironment(), ...variables };
       // The workspace setting decides the credential; variables must not sneak in another one.

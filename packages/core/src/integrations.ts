@@ -1,4 +1,3 @@
-import { pluginStore } from "./plugins.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +17,8 @@ import { settingsStore } from "./settings.ts";
 import { t } from "./i18n.ts";
 import { mcpOAuth, type McpOAuthStatus } from "./mcp-oauth.ts";
 import { environmentStore } from "./environments.ts";
+import { agentsHomeDirectory, claudeHomeDirectory, codexHomeDirectory, realPathOrSelf } from "./agent-folders.ts";
+import { agentExtensions, disabledSkillNames, splitFrontmatter } from "./agent-extensions.ts";
 
 // ---------------------------------------------------------------- MCP servers
 
@@ -42,7 +43,7 @@ const mcpServerColumns = new Set((database.prepare("PRAGMA table_info(mcp_server
 if (!mcpServerColumns.has("oauth")) database.exec("ALTER TABLE mcp_servers ADD COLUMN oauth TEXT NOT NULL DEFAULT ''");
 if (!mcpServerColumns.has("environment_id")) database.exec("ALTER TABLE mcp_servers ADD COLUMN environment_id TEXT NOT NULL DEFAULT ''");
 
-const reservedServerNames = new Set(["harnold", "harnold_memory", "harnold_media"]);
+const reservedServerNames = new Set(["harnold", "harnold_memory", "harnold_media", "harnold_questions"]);
 
 export const mcpServerInputSchema = z.object({
   name: z
@@ -343,76 +344,55 @@ export async function testMcpServer(storedServer: McpServer): Promise<McpServerT
   return testResult;
 }
 
-// ---------------------------------------------------------------- Skills (Claude skill format)
+// ---------------------------------------------------------------- Skills (open SKILL.md format)
 
 export type SkillScope = "user" | "project";
 export type Skill = { name: string; description: string; scope: SkillScope; path: string; enabled: boolean };
 
 const skillNamePattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
-function skillsRootOf(scope: SkillScope, project: Project | null): string {
-  if (scope === "user") return path.join(os.homedir(), ".claude", "skills");
-  if (!project) throw new Error(t("Projekt fehlt"));
-  return path.join(project.path, ".claude", "skills");
+/** Folders of one scope; new skills go into the first one (`.agents/skills`, readable by every agent program). */
+function skillsRootsOf(scope: SkillScope, project: Project | null): string[] {
+  if (scope === "project" && !project) throw new Error(t("Projekt fehlt"));
+  const base = (provider: "agents" | "claude" | "codex") =>
+    scope === "project" ? path.join(project!.path, `.${provider}`) : { agents: agentsHomeDirectory, claude: claudeHomeDirectory, codex: codexHomeDirectory }[provider]();
+  return (["agents", "claude", "codex"] as const).map((provider) => path.join(base(provider), "skills"));
 }
-
-function parseFrontmatter(markdown: string): Record<string, string> {
-  const frontmatter = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
-  const fields: Record<string, string> = {};
-  let currentKey: string | null = null;
-  for (const line of frontmatter.split(/\r?\n/)) {
-    const keyMatch = line.match(/^([A-Za-z_-]+):\s*(.*)$/);
-    if (keyMatch) {
-      currentKey = keyMatch[1];
-      fields[currentKey] = keyMatch[2].replace(/^["']|["']$/g, "").replace(/\\"/g, "\"").replace(/^[>|]-?$/, "");
-    } else if (currentKey && /^\s+/.test(line)) {
-      fields[currentKey] = `${fields[currentKey]} ${line.trim()}`.trim();
-    }
-  }
-  return fields;
-}
-
-const disabledSkillNames = () => new Set(settingsStore.read<string[]>("skills.disabled", []));
 
 function discoverSkills(scope: SkillScope, project: Project | null): Skill[] {
-  const skillsRoot = skillsRootOf(scope, project);
-  let directoryEntries: fs.Dirent[];
-  try {
-    directoryEntries = fs.readdirSync(skillsRoot, { withFileTypes: true });
-  } catch {
-    return [];
-  }
   const disabledNames = disabledSkillNames();
-  return directoryEntries.flatMap((entry) => {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) return [];
-    const skillFile = path.join(skillsRoot, entry.name, "SKILL.md");
-    if (!fs.existsSync(skillFile)) return [];
-    const frontmatter = parseFrontmatter(fs.readFileSync(skillFile, "utf8").slice(0, 8_000));
-    const name = frontmatter.name || entry.name;
-    return [{ name, description: frontmatter.description ?? "", scope, path: entry.name, enabled: !disabledNames.has(name) }];
-  });
+  const skillsByName = new Map<string, Skill>();
+  for (const skillsRoot of skillsRootsOf(scope, project)) {
+    let directoryEntries: fs.Dirent[];
+    try {
+      directoryEntries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of directoryEntries) {
+      if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+      const skillFile = path.join(skillsRoot, entry.name, "SKILL.md");
+      if (!fs.existsSync(skillFile)) continue;
+      const { fields } = splitFrontmatter(fs.readFileSync(skillFile, "utf8").slice(0, 8_000));
+      const name = fields.name || entry.name;
+      if (!skillsByName.has(name)) skillsByName.set(name, { name, description: fields.description ?? "", scope, path: entry.name, enabled: !disabledNames.has(name) });
+    }
+  }
+  return [...skillsByName.values()];
 }
 
 function skillOptionFor(project: Project): string[] | "all" {
   const disabledNames = disabledSkillNames();
   if (!disabledNames.size) return "all";
   // A list hides everything unlisted – so the skills of enabled plugins (`plugin:skill`) are listed too.
-  const pluginSkillNames = pluginStore
-    .list()
-    .filter((plugin) => plugin.enabled)
-    .flatMap((plugin) => {
-      try {
-        return fs.readdirSync(path.join(plugin.path, "skills"), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => `${plugin.name}:${entry.name}`);
-      } catch {
-        return [];
-      }
-    });
-  return [...skillStore.list(project).filter((skill) => skill.enabled).map((skill) => skill.name), ...pluginSkillNames];
+  return agentExtensions.skills({ workingDirectory: project.path }).map((skill) => skill.name);
 }
 
+/** The skill's file in the first folder that has it; a new one in the neutral folder. */
 function resolveSkillFile(scope: SkillScope, project: Project | null, skillDirectory: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(skillDirectory) || skillDirectory.startsWith(".")) throw new Error(t("Ungültiger Skill-Name"));
-  return path.join(skillsRootOf(scope, project), skillDirectory, "SKILL.md");
+  const candidates = skillsRootsOf(scope, project).map((skillsRoot) => path.join(skillsRoot, skillDirectory, "SKILL.md"));
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0];
 }
 
 export const skillStore = {
@@ -431,8 +411,7 @@ export const skillStore = {
   },
   create(scope: SkillScope, project: Project | null, name: string, description: string, instructions: string): void {
     if (!skillNamePattern.test(name)) throw new Error(t("Skill-Name: Kleinbuchstaben, Ziffern und -"));
-    const skillFile = resolveSkillFile(scope, project, name);
-    if (fs.existsSync(skillFile)) throw new Error(t("Skill „{0}“ existiert bereits", name));
+    if (fs.existsSync(resolveSkillFile(scope, project, name))) throw new Error(t("Skill „{0}“ existiert bereits", name));
     const escapedDescription = description.replace(/\s+/g, " ").trim().replace(/"/g, '\\"');
     skillStore.write(scope, project, name, `---\nname: ${name}\ndescription: "${escapedDescription}"\n---\n\n${instructions.trim()}\n`);
   },
@@ -444,7 +423,13 @@ export const skillStore = {
     eventHub.publish({ type: "integrations_changed" });
   },
 
+  /** Removes the skill and the links to it in the other programs' folders (never a second, separate copy). */
   remove(scope: SkillScope, project: Project | null, name: string): void {
-    fs.rmSync(path.dirname(resolveSkillFile(scope, project, name)), { recursive: true, force: true });
+    const target = realPathOrSelf(path.dirname(resolveSkillFile(scope, project, name)));
+    const copies = skillsRootsOf(scope, project)
+      .map((skillsRoot) => path.join(skillsRoot, name))
+      .filter((skillFolder) => fs.existsSync(skillFolder) && realPathOrSelf(skillFolder) === target);
+    // Links first: removing the folder they point to would leave them unrecognisable.
+    for (const skillFolder of copies.sort((first, second) => Number(!fs.lstatSync(first).isSymbolicLink()) - Number(!fs.lstatSync(second).isSymbolicLink()))) fs.rmSync(skillFolder, { recursive: true, force: true });
   },
 };

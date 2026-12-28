@@ -263,4 +263,11 @@ export const englishTexts: Record<string, string> = {
   "Sandbox": "Sandbox",
   "Mitglieder arbeiten in einer Sandbox, die dieser Server nicht bietet (Linux mit Landlock nötig). Ein Admin kann sie unter Team → Sandbox ausschalten.": "Members work in a sandbox this server doesn't offer (Linux with Landlock required). An admin can switch it off under Team → Sandbox.",
   "Claude-Konto nicht angemeldet – Einstellungen → Claude": "Claude account not signed in – Settings → Claude",
+  "Weiter mit {0} – der bisherige Verlauf wird übergeben": "Continuing with {0} – the history so far is handed over",
+  "Weiter mit {0}": "Continuing with {0}",
+  "Abgelehnt": "Declined",
+  "Die Nachricht kam nicht mehr an – bitte noch einmal senden.": "The message did not arrive – please send it again.",
+  "Kontext zusammengefasst": "Context summarized",
+  "Die Zusammenfassung ist fehlgeschlagen.": "Summarizing failed.",
+  "Für diese Nachricht gibt es keine Datei-Sicherung.": "There is no file checkpoint for this message.",
 };

@@ -71,23 +71,16 @@ function moveNow(sessionId: string, targetProjectId: string): void {
   if (!fromProject || !toProject) throw new Error(t("Projekt nicht gefunden"));
   if (fromProject.id === toProject.id) return;
   const contextKept = session.agentSessionId ? carryTranscriptOver(session.agentSessionId, fromProject.path, toProject.id, toProject.path) : true;
-  sessionStore.update(sessionId, { projectId: toProject.id, ...(contextKept ? {} : { agentSessionId: null }) });
+  // Parked threads of other programs belong to the old folder; they get the history again when they take over.
+  sessionStore.update(sessionId, { projectId: toProject.id, agentThreads: {}, ...(contextKept ? {} : { agentSessionId: null }) });
   const toEnvironment = environmentStore.forProject(toProject.id);
   appendNotice(
     sessionId,
-    `Verschoben von ${fromProject.name} nach ${toProject.name}${toEnvironment ? ` (Umgebung ${toEnvironment.name})` : ""}${contextKept ? "" : " · Agent startet mit neuem Kontext"}`,
+    `Verschoben von ${fromProject.name} nach ${toProject.name}${toEnvironment ? ` (Umgebung ${toEnvironment.name})` : ""}${contextKept ? "" : " · Verlauf wird neu übergeben"}`,
   );
   eventHub.publish({ type: "sessions_changed", projectId: fromProject.id });
   eventHub.publish({ type: "sessions_changed", projectId: toProject.id });
   eventHub.publish({ type: "session_moved", sessionId, fromProjectId: fromProject.id, toProjectId: toProject.id });
-}
-
-/** Plain-text history for a fork without a known agent fork point. */
-function transcriptOf(chatItems: ChatItem[]): string {
-  const lines = chatItems.flatMap((chatItem) =>
-    chatItem.kind === "user_text" ? [`Nutzer: ${chatItem.text}`] : chatItem.kind === "assistant_text" ? [`Assistent: ${chatItem.text}`] : [],
-  );
-  return `Bisheriger Verlauf dieser Unterhaltung (zur Orientierung, nicht erneut ausführen):\n\n${lines.join("\n\n").slice(-30_000)}\n\n---\nNeue Nachricht:`;
 }
 
 /** Root of a message's versions: an edited message in a version belongs to the versions of the message it replaced. */
@@ -110,19 +103,20 @@ export const sessionActions = {
     if (editedIndex < 0) throw new Error(t("Nachricht nicht gefunden"));
     const keptItems = chatItems.slice(0, editedIndex);
     const lastTurnResult = [...keptItems].reverse().find((chatItem) => chatItem.kind === "turn_result");
-    let pendingFork: PendingFork | null = null;
-    if (lastTurnResult?.kind === "turn_result") {
-      pendingFork = lastTurnResult.agentSessionId && lastTurnResult.lastChainUuid
-        ? { mode: "resume", agentSessionId: lastTurnResult.agentSessionId, resumeAt: lastTurnResult.lastChainUuid }
-        : { mode: "transcript", transcript: transcriptOf(keptItems) };
-    }
+    // Claude Code and Codex branch their own conversation off at that point; every other case gets the history handed over.
+    const pendingFork: PendingFork | null =
+      lastTurnResult?.kind === "turn_result" && lastTurnResult.agentSessionId && lastTurnResult.lastChainUuid
+        ? { mode: "resume", agentSessionId: lastTurnResult.agentSessionId, resumeAt: lastTurnResult.lastChainUuid, backendId: lastTurnResult.backendId }
+        : null;
     const versionRoot = versionRootOf(session, itemId);
     const forkedSession = sessionStore.create(session.projectId, session.title, { originSessionId: versionRoot.sessionId, originItemId: versionRoot.itemId, pendingFork });
-    // The fork continues with the agent program its origin used (its conversation id belongs to it).
-    if (session.backendId) sessionStore.update(forkedSession.id, { backendId: session.backendId });
+    // The fork continues with the agent program its origin used.
+    const backendId = session.pickedBackendId ?? session.backendId;
+    if (backendId) sessionStore.update(forkedSession.id, { pickedBackendId: backendId });
     for (const keptItem of keptItems) {
-      const { id: _id, sessionId: _sessionId, createdAt, ...payload } = keptItem;
-      chatItemStore.append(forkedSession.id, payload, createdAt);
+      const { id, sessionId: _sessionId, createdAt, ...payload } = keptItem;
+      const copiedItem = chatItemStore.append(forkedSession.id, payload, createdAt);
+      if (id === session.contextStartItemId) sessionStore.update(forkedSession.id, { contextStartItemId: copiedItem.id });
     }
     eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
     return forkedSession;
@@ -146,7 +140,7 @@ export const sessionActions = {
     if (agentRuntime.isRunning(sessionId)) throw new Error(t("Erst den laufenden Durchlauf stoppen"));
     agentRuntime.clearQueue(sessionId);
     chatItemStore.clear(sessionId);
-    sessionStore.update(sessionId, { agentSessionId: null });
+    sessionStore.update(sessionId, { agentSessionId: null, agentThreads: {}, contextStartItemId: null });
     eventHub.publish({ type: "session_cleared", sessionId });
     eventHub.publish({ type: "sessions_changed", projectId: session.projectId });
   },

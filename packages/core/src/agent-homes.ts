@@ -19,6 +19,8 @@ export type AgentHomesManifest = {
   claudeDirectory: string | null;
   claudeJson: boolean;
   codexDirectory: string | null;
+  /** The provider-neutral `~/.agents` (skills); missing in older archives. */
+  agentsDirectory?: string | null;
 };
 
 export type AgentTransferOptions = { includeConfiguration: boolean; includeTranscripts: boolean };
@@ -30,6 +32,7 @@ const claudeDirectory = () => process.env.CLAUDE_CONFIG_DIR ?? path.join(os.home
 /** Claude Code keeps MCP servers and per-project settings in .claude.json next to (or inside) its config dir. */
 const claudeJsonPath = () => (process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR, ".claude.json") : path.join(os.homedir(), ".claude.json"));
 const codexDirectory = () => process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
+const agentsDirectory = () => path.join(os.homedir(), ".agents");
 
 /** What shapes the agent's behaviour; caches, logs, history and logins stay behind. */
 const claudeConfigurationEntries = ["CLAUDE.md", "settings.json", "keybindings.json", "skills", "agents", "commands", "output-styles", "plugins"];
@@ -158,6 +161,11 @@ function planAgentHomes(movedPaths: string[], options: AgentTransferOptions): { 
     } catch {
       /* unreadable .claude.json: nothing to carry */
     }
+  }
+
+  if (options.includeConfiguration && fs.existsSync(agentsDirectory())) {
+    entries.push({ sourcePath: path.join(agentsDirectory(), "skills"), target: path.join("agents", "skills"), kind: "configuration" });
+    manifest.agentsDirectory = agentsDirectory();
   }
 
   const codexSource = codexDirectory();
@@ -384,6 +392,7 @@ export function applyAgentHomes(stagedDirectory: string, manifest: AgentHomesMan
   const homePairs: [string, string][] = [
     ...(manifest.claudeDirectory ? [[manifest.claudeDirectory, claudeDirectory()] as [string, string]] : []),
     ...(manifest.codexDirectory ? [[manifest.codexDirectory, codexDirectory()] as [string, string]] : []),
+    ...(manifest.agentsDirectory ? [[manifest.agentsDirectory, agentsDirectory()] as [string, string]] : []),
   ];
   // Transcripts: only moved folders and the agent homes. Configuration: additionally the old home folder.
   const transcriptRewriter = createPathRewriter([...movedPathPairs, ...homePairs], manifest.caseInsensitivePaths);
@@ -415,6 +424,13 @@ export function applyAgentHomes(stagedDirectory: string, manifest: AgentHomesMan
     }
     fs.mkdirSync(path.dirname(claudeJsonPath()), { recursive: true });
     fs.writeFileSync(claudeJsonPath(), JSON.stringify(existing === undefined ? incoming : mergeJson(existing, incoming), null, 2));
+  });
+
+  attempt(() => {
+    const uploadedAgents = path.join(uploadedRoot, "agents");
+    if (!fs.existsSync(uploadedAgents)) return;
+    fs.mkdirSync(agentsDirectory(), { recursive: true });
+    mergeDirectory(uploadedAgents, agentsDirectory(), path.join(backupDirectory, "agents"), problems, options);
   });
 
   attempt(() => {

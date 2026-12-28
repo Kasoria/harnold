@@ -1,4 +1,5 @@
 import { settingsStore } from "./settings.ts";
+import { sessionStore } from "./db.ts";
 import { normalizeBackendId, type AgentBackendId } from "./agent-backend-settings.ts";
 
 /**
@@ -38,6 +39,7 @@ export const agentRoleSettings = {
       next[role] = { backendId: normalizeBackendId(change.backendId), model: change.model?.trim() || null };
     }
     settingsStore.write(rolesKey, next);
+    if (next.chat.backendId !== current.chat.backendId) sessionStore.clearPickedBackends();
     return next;
   },
   of(role: AgentRole | null | undefined): AgentRoleDefaults {

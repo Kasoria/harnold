@@ -21,6 +21,8 @@ export type Session = {
   agentId: string | null;
   /** Agent program this conversation runs on (null until its first turn). */
   backendId?: AgentBackendId | null;
+  /** Program picked in the composer for the next message. */
+  pickedBackendId?: AgentBackendId | null;
   /** Created by this task; shown as one row per task, not per run. */
   taskId: string | null;
   /** Created by a mailbox (integration); hidden from the normal conversation list. */
@@ -440,7 +442,7 @@ export type BackendCapabilities = { interactivePermissions: boolean; questions: 
 export type RewindResult = { canRewind: boolean; error?: string; filesChanged?: string[]; insertions?: number; deletions?: number };
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 /** runtime null = nothing to install (Harnold-Agent). */
-export type BackendStatus = { id: AgentBackendId; name: string; ready: boolean; runtime: AgentRuntimeStatus | null; capabilities: BackendCapabilities };
+export type BackendStatus = { id: AgentBackendId; name: string; ready: boolean; runtime: AgentRuntimeStatus | null; capabilities: BackendCapabilities; defaultModel?: string };
 export type AgentBackendsView = { activeId: AgentBackendId; backends: BackendStatus[] };
 
 /** Workspace defaults per role: what runs conversations and what runs unattended work (tasks, mailbox). */

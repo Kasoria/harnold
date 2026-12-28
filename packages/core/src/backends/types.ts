@@ -1,4 +1,5 @@
 import type { SandboxPolicy } from "../sandbox.ts";
+import type { ExtensionLocation } from "../agent-extensions.ts";
 import type { Attachment, ChatItemPayload, PendingFork, Project, Session } from "../db.ts";
 import type { AgentRuntimeStatus } from "../agent-runtimes.ts";
 import type { AgentBackendId } from "../agent-backend-settings.ts";
@@ -39,6 +40,8 @@ export type BackendStatus = {
   /** null = nothing to install (Harnold's own agent). */
   runtime: AgentRuntimeStatus | null;
   capabilities: BackendCapabilities;
+  /** Model the program uses when nothing else picks one. */
+  defaultModel?: string;
 };
 
 /** Everything a backend needs for one turn; prepared by the orchestrator in agent.ts. */
@@ -57,8 +60,12 @@ export type TurnContext = {
   env: NodeJS.ProcessEnv;
   /** Set when the agent works for a member: its processes run in this Landlock sandbox. */
   sandbox: SandboxPolicy | null;
-  /** Harnold's instructions (memory, design system, team, environment …) for the system prompt. */
+  /** Harnold's instructions (memory, design system, team, environment, instruction files …) for the system prompt. */
   systemPromptAppend: string;
+  /** Where this turn's skills and commands come from. */
+  location: ExtensionLocation;
+  /** Claude config dir of the project's account (its MCP servers and memory, whichever program runs). */
+  claudeConfigDirectory?: string;
 };
 
 export type TurnInput = TurnContext & {

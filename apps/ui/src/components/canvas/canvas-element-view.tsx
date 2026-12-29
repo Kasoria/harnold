@@ -1,3 +1,4 @@
+import { htmlExtensions } from "./mobile-previews";
 import { useEffect, useRef } from "react";
 import { api } from "@/api";
 import type { CanvasElement, DevServer } from "@/types";
@@ -12,6 +13,7 @@ type CanvasElementViewProps = {
   editing: boolean;
   reloadKey: number;
   zoom: number;
+  previewEnabled: boolean;
   onPointerDown: (pointerEvent: React.PointerEvent, element: CanvasElement) => void;
   onResizePointerDown: (pointerEvent: React.PointerEvent, element: CanvasElement) => void;
   onDoubleClick: (element: CanvasElement) => void;
@@ -27,9 +29,6 @@ type CanvasElementViewProps = {
   activePaths: Set<string>;
   onOpenEntry: (filePath: string, root?: string) => void;
 };
-
-const htmlExtensions = /\.html?$/i;
-
 function EditableText(props: { value: string; className: string; onChange: (text: string) => void; onDone: () => void }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -70,7 +69,9 @@ export function CanvasElementView(props: CanvasElementViewProps) {
         return (
           <>
             <div className="size-full overflow-hidden rounded-md border bg-white shadow-xs">
-              {isHtml ? (
+              {!props.previewEnabled ? (
+                <div className="size-full bg-muted" />
+              ) : isHtml ? (
                 <iframe
                   key={props.reloadKey}
                   title={fileName}
@@ -114,6 +115,9 @@ export function CanvasElementView(props: CanvasElementViewProps) {
           />
         );
       case "app":
+        if (!props.previewEnabled) {
+          return <div className="size-full truncate rounded-md border bg-muted p-2 text-xs">{element.title || t("App")}</div>;
+        }
         return <AppTile element={element} devServers={props.devServers} interactive={props.interactive} reloadKey={props.reloadKey} />;
       case "connector":
         return null;

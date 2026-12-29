@@ -1,3 +1,4 @@
+import { mobilePreviewIds } from "./mobile-previews";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ExternalLink, Maximize, MessageSquarePlus, Minus, Monitor, MousePointerClick, Plus, Smartphone, Trash2 } from "lucide-react";
 import { api } from "@/api";
@@ -420,6 +421,13 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     const container = containerRef.current;
     if (!container) return;
     type Pinch = { startDistance: number; startZoom: number; worldX: number; worldY: number };
+    let pinchFrame: number | null = null;
+    let pendingViewport: Viewport | null = null;
+    const flushPinch = () => {
+      pinchFrame = null;
+      if (pendingViewport) setViewport(pendingViewport);
+      pendingViewport = null;
+    };
     let activePinch: Pinch | null = null;
     let gestureStartZoom: number | null = null;
 
@@ -468,10 +476,13 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       const nextZoom = clampZoom((activePinch.startZoom * touchDistance(touchEvent.touches)) / activePinch.startDistance);
       const midpoint = touchMidpoint(touchEvent.touches);
       // The world point that started under the fingers stays under them (zoom + two-finger pan in one).
-      setViewport({ zoom: nextZoom, panX: midpoint.x - activePinch.worldX * nextZoom, panY: midpoint.y - activePinch.worldY * nextZoom });
+      pendingViewport = { zoom: nextZoom, panX: midpoint.x - activePinch.worldX * nextZoom, panY: midpoint.y - activePinch.worldY * nextZoom };
+      pinchFrame ??= requestAnimationFrame(flushPinch);
     };
     const handleTouchEnd = (touchEvent: TouchEvent) => {
       if (activePinch && touchEvent.touches.length < 2) {
+        if (pinchFrame !== null) cancelAnimationFrame(pinchFrame);
+        flushPinch();
         activePinch = null;
         interactionRef.current = null;
         setInteractionKind(null);
@@ -503,6 +514,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     container.addEventListener("gesturechange", handleGestureChange);
     container.addEventListener("gestureend", handleGestureEnd);
     return () => {
+      if (pinchFrame !== null) cancelAnimationFrame(pinchFrame);
       container.removeEventListener("touchstart", handleTouchStart, { capture: true });
       container.removeEventListener("touchmove", handleTouchMove, { capture: true });
       container.removeEventListener("touchend", handleTouchEnd, { capture: true });
@@ -797,6 +809,18 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     return () => resizeObserver.disconnect();
   }, []);
 
+  // Keep the same documents mounted during continuous touch movement.
+  const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+  const [previewViewport, setPreviewViewport] = useState(viewport);
+  useEffect(() => {
+    if (!coarsePointer) return;
+    const timer = window.setTimeout(() => setPreviewViewport(viewport), 140);
+    return () => window.clearTimeout(timer);
+  }, [coarsePointer, viewport]);
+  const previewIds = coarsePointer
+    ? mobilePreviewIds(elements, previewViewport, containerSize, selectedElementId, interactiveElementId)
+    : null;
+
   const selectedRect = selectedElement ? displayRectOf(selectedElement) : null;
   const selectionToolbarPosition =
     selectedElement && selectedRect
@@ -813,6 +837,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
         key={element.id}
         element={element}
         projectId={projectId}
+        previewEnabled={previewIds === null || previewIds.has(element.id)}
         zoom={viewport.zoom}
         selected={element.id === selectedElementId}
         editing={element.id === editingElementId}

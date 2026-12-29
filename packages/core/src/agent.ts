@@ -459,7 +459,16 @@ function registerBackgroundTurnsOf(backend: AgentBackend): void {
   });
 }
 
+const isCompactCommand = (text: string) => /^\/compact(?:\s|$)/.test(text.trim());
+
 export const agentRuntime = {
+  assertCommandAvailable(session: Session, text: string, requestedBackendId?: string): void {
+    if (!isCompactCommand(text)) return;
+    if (!session.agentSessionId || session.backendId !== backendIdFor(session.id, requestedBackendId, defaultAgentRole)) {
+      throw new Error(t("Sende zuerst eine Nachricht mit diesem Agenten."));
+    }
+  },
+
   isRunning(sessionId: string): boolean {
     return runningTurns.has(sessionId);
   },
@@ -500,13 +509,15 @@ export const agentRuntime = {
     const pendingFork = !resumeSessionId && forksItself(session, backend.id) ? session.pendingFork : null;
     // Claude Code knows its own slash commands; the others get them expanded. With a history in front, Claude
     // no longer sees the command at the start of the message, so it is expanded for it as well.
-    const messageText = backend.id !== "claude-code" || handover ? agentExtensions.expandSlashCommand(text, context.location) : text;
+    const compactRequested = isCompactCommand(text);
+    const messageText = !compactRequested && (backend.id !== "claude-code" || handover) ? agentExtensions.expandSlashCommand(text, context.location) : text;
 
     registerBackgroundTurns();
     const abortController = new AbortController();
     const turnOutcome = driveTurn(sessionId, abortController, () =>
       backend.runTurn({
         ...context,
+        compactRequested,
         effort: backend.capabilities.effort ? effort : undefined,
         promptText: `${handover ? `${handover}\n\n` : ""}${messageText}${mentionHintFor(project.id, text, session.agentId)}`,
         attachments,
@@ -518,6 +529,7 @@ export const agentRuntime = {
         requestPermission: (toolName, toolInput, signal, suggestions) => requestPermission(sessionId, toolName, toolInput, signal, suggestions),
       }),
     );
+    if (switched || !resumeSessionId) void turnOutcome.then(() => eventHub.publish({ type: "sessions_changed", projectId: project.id }));
     if (provisionalTitle && backend.generatedTitle) void turnOutcome.then(() => adoptGeneratedTitle(sessionId, provisionalTitle, backend));
     void turnOutcome.finally(() => agentActors.end(sessionId, actorToken)).catch(() => undefined);
     return turnOutcome;
@@ -602,7 +614,8 @@ export const agentRuntime = {
 
   /** Sends the message into the running turn when the agent program can take it (Claude Code); false = queue it. */
   steer({ sessionId, text, attachments = [], backendId }: TurnRequest): boolean {
-    if (!runningTurns.has(sessionId)) return false;
+    // Slash commands need their own turn for command dispatch and skill expansion.
+    if (!runningTurns.has(sessionId) || /^\/[\w:.-]+(?:\s|$)/.test(text.trim())) return false;
     const session = sessionStore.get(sessionId);
     const project = session && projectStore.get(session.projectId);
     if (!session || !project) return false;

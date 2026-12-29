@@ -19,6 +19,7 @@ export type Session = {
   forkItemId: string | null;
   /** Team member this conversation is with; null = default Harnold agent. */
   agentId: string | null;
+  agentSessionId?: string | null;
   /** Agent program this conversation runs on (null until its first turn). */
   backendId?: AgentBackendId | null;
   /** Program picked in the composer for the next message. */

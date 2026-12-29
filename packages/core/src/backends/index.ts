@@ -17,7 +17,15 @@ export const agentBackends = {
   list: (): AgentBackend[] => Object.values(backends),
 
   async view(forceRefresh = false): Promise<AgentBackendsView> {
-    return { activeId: agentBackendSettings.read(), backends: await Promise.all(Object.values(backends).map(async (backend) => ({ ...(await backend.status(forceRefresh)), defaultModel: backend.defaultModel() }))) };
+    const statuses = await Promise.all(Object.values(backends).map(async (backend) => {
+      try {
+        return { ...(await backend.status(forceRefresh)), defaultModel: backend.defaultModel() };
+      } catch (error) {
+        console.warn("Agent status unavailable", backend.id, error);
+        return { id: backend.id, name: backend.name, ready: false, runtime: null, capabilities: backend.capabilities };
+      }
+    }));
+    return { activeId: agentBackendSettings.read(), backends: statuses };
   },
 
   setActive(backendId: AgentBackendId): void {

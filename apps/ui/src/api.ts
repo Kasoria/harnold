@@ -432,11 +432,13 @@ export function connectEvents(
     const currentSocket = new WebSocket(socketUrl);
     socket = currentSocket;
     currentSocket.onopen = () => {
+      if (closedByClient || socket !== currentSocket) return;
       lastMessageAt = Date.now();
       onConnectionChange?.(true, hasConnectedBefore);
       hasConnectedBefore = true;
     };
     currentSocket.onmessage = (messageEvent) => {
+      if (closedByClient || socket !== currentSocket) return;
       lastMessageAt = Date.now();
       const parsedEvent = JSON.parse(messageEvent.data) as ServerEvent | { type: "heartbeat" };
       if (parsedEvent.type === "heartbeat") return;

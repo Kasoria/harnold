@@ -694,14 +694,17 @@ export function ChatPane(props: ChatPaneProps) {
               onError={props.onError}
               contextIndicator={(composerModel, composerBackend) =>
                 <ContextIndicator
+                  key={composerBackend?.id}
                   sessionId={props.session?.id ?? null}
                   model={composerModel}
                   contextTokens={contextTokens}
                   contextWindow={lastTurnContext?.contextWindow ?? null}
                   running={running}
-                  onCompact={() => props.onSend("/compact", "default", composerModel || undefined, undefined, undefined, composerBackend?.id)}
+                  onCompact={props.session?.agentSessionId && props.session.backendId === composerBackend?.id
+                    ? () => props.onSend("/compact", "default", composerModel || undefined, undefined, undefined, composerBackend?.id)
+                    : undefined}
                   projectId={props.project?.id ?? ""}
-                  hasBreakdown={composerBackend?.capabilities.contextBreakdown ?? true}
+                  hasBreakdown={Boolean(composerBackend?.capabilities.contextBreakdown && props.session?.backendId === composerBackend.id)}
                 />
               }
               directories={props.session?.directories}

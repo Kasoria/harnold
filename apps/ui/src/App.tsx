@@ -160,17 +160,40 @@ export function App() {
     else safeStorage.removeItem(activeEnvironmentStorageKey);
   }, [activeEnvironmentId]);
 
-  /** Replaces the open approvals with what the server has waiting (events missed while offline, e.g. phone locked, would otherwise leave cards missing or stale). */
-  const syncPermissionRequests = useCallback(
-    () =>
-      api
-        .readToday()
-        .then((overview) =>
-          setPermissionRequests(overview.waiting.map(({ requestId, sessionId, toolName, input, alwaysAllowLabel }) => ({ requestId, sessionId, toolName, input, alwaysAllowLabel }))),
-        )
-        .catch(() => undefined),
-    [],
-  );
+  // A reconnect can miss both turn endings and approvals. Keep events received while
+  // the Core snapshot is in flight so a slow response cannot undo a newer change.
+  const pendingSync = useRef<{
+    turns: Map<string, boolean>;
+    permissions: Map<string, PermissionRequest | null>;
+  } | null>(null);
+  const syncLiveState = useCallback(async () => {
+    const changes = { turns: new Map<string, boolean>(), permissions: new Map<string, PermissionRequest | null>() };
+    pendingSync.current = changes;
+    try {
+      const overview = await api.readToday().catch(async () => {
+        // The socket may reconnect before HTTP requests succeed after wake.
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        return pendingSync.current === changes ? api.readToday() : null;
+      });
+      if (!overview || pendingSync.current !== changes) return;
+      const running = new Set(overview.running.map((session) => session.sessionId));
+      for (const [sessionId, isRunning] of changes.turns) {
+        if (isRunning) running.add(sessionId);
+        else running.delete(sessionId);
+      }
+      const waiting = new Map<string, PermissionRequest>(overview.waiting.map((request) => [request.requestId, request]));
+      for (const [requestId, request] of changes.permissions) {
+        if (request) waiting.set(requestId, request);
+        else waiting.delete(requestId);
+      }
+      setRunningSessionIds(running);
+      setPermissionRequests([...waiting.values()]);
+    } catch (error) {
+      if (pendingSync.current === changes) reportError(error);
+    } finally {
+      if (pendingSync.current === changes) pendingSync.current = null;
+    }
+  }, [reportError]);
 
   useEffect(() => {
     void refreshTasks();
@@ -178,20 +201,21 @@ export function App() {
     void refreshMail();
     void refreshEnvironments();
     void refreshTeam();
-    // Approvals that were already waiting before this window opened.
-    void syncPermissionRequests();
     api.readDefaultModel().then((modelSettings) => setDefaultModel(modelSettings.defaultModel)).catch(reportError);
     api.readAgentRoles().then(setAgentRoles).catch(() => undefined);
     api.readProviders().then(setProviders).catch(reportError);
     api.readVoiceSettings().then(setVoiceSettings).catch(reportError);
     api.readCodexStatus().then(setCodexStatus).catch(() => undefined);
-    Promise.all([api.readClaudeStatus(), api.readAgentBackends()])
-      .then(([loadedStatus, loadedBackends]) => {
-        setClaudeStatus(loadedStatus);
+    const claudeStatusRequest = api.readClaudeStatus().then((status) => {
+      setClaudeStatus(status);
+      return status;
+    }).catch(() => null);
+    api.readAgentBackends()
+      .then(async (loadedBackends) => {
         setAgentBackends(loadedBackends);
         const activeBackend = loadedBackends.backends.find((backend) => backend.id === loadedBackends.activeId);
         // Unknown Claude CLI state (status failed) is no reason to block – the agent reports real auth errors itself.
-        if (activeBackend && !activeBackend.ready && !(activeBackend.id === "claude-code" && loadedStatus.cliError)) setOnboardingVisible(true);
+        if (activeBackend && !activeBackend.ready && !(activeBackend.id === "claude-code" && (await claudeStatusRequest)?.cliError)) setOnboardingVisible(true);
       })
       .catch(reportError);
   }, [refreshTasks, refreshChannels, refreshMail, refreshEnvironments]);
@@ -202,11 +226,6 @@ export function App() {
         .listSessions(projectId)
         .then((loadedSessions) => {
           setSessionsByProjectId((previous) => ({ ...previous, [projectId]: loadedSessions }));
-          setRunningSessionIds((previous) => {
-            const next = new Set(previous);
-            for (const session of loadedSessions) if (session.running) next.add(session.id);
-            return next;
-          });
         })
         .catch(reportError),
     [reportError],
@@ -275,6 +294,7 @@ export function App() {
             });
             return;
           case "turn_state":
+            pendingSync.current?.turns.set(serverEvent.sessionId, serverEvent.running);
             setRunningSessionIds((previous) => {
               const next = new Set(previous);
               if (serverEvent.running) next.add(serverEvent.sessionId);
@@ -295,6 +315,7 @@ export function App() {
             if (serverEvent.sessionId === currentSessionId) setLiveContextTokens(serverEvent.tokens);
             return;
           case "permission_request":
+            pendingSync.current?.permissions.set(serverEvent.requestId, serverEvent);
             notifyPermissionRequest(t("Freigabe nötig"), `${serverEvent.toolName} ${summarizeToolInput(serverEvent.input)}`.trim().slice(0, 140), () => {
               const reference = sessionReferenceForRef.current(serverEvent.sessionId);
               if (reference) openSessionFromScreenRef.current(reference.projectId, reference.sessionId);
@@ -302,6 +323,7 @@ export function App() {
             setPermissionRequests((previous) => (previous.some((request) => request.requestId === serverEvent.requestId) ? previous : [...previous, serverEvent]));
             return;
           case "permission_resolved":
+            pendingSync.current?.permissions.set(serverEvent.requestId, null);
             setPermissionRequests((previous) => previous.filter((request) => request.requestId !== serverEvent.requestId));
             return;
           case "agent_status":
@@ -390,7 +412,12 @@ export function App() {
       },
       (connected, isReconnect) => {
         setLiveConnected(connected);
-        if (!connected || !isReconnect) return;
+        if (!connected) {
+          pendingSync.current = null;
+          return;
+        }
+        void syncLiveState();
+        if (!isReconnect) return;
         // Events during the gap are gone for good: reload everything the screen shows from the Core.
         const { activeProjectId: currentProjectId, activeSessionId: currentSessionId } = activeIdsRef.current;
         if (currentSessionId) {
@@ -400,7 +427,8 @@ export function App() {
         }
         setStreamingDraft("");
         setStreamingThinking("");
-        void syncPermissionRequests();
+        setAgentStatus(null);
+        setLiveContextTokens(null);
         if (currentProjectId) void refreshSessions(currentProjectId);
         api.listProjects().then(setProjects).catch(() => undefined);
         void refreshTasks();
@@ -410,7 +438,7 @@ export function App() {
         setTodayReloadCounter((previous) => previous + 1);
         setFileChangeCounter((previous) => previous + 1);
       }),
-    [refreshSessions, refreshTasks, refreshChannels, refreshMail, refreshEnvironments, syncPermissionRequests, navigate],
+    [refreshSessions, refreshTasks, refreshChannels, refreshMail, refreshEnvironments, syncLiveState, navigate],
   );
 
   // The model pickers list the models of the active provider.

@@ -1,5 +1,11 @@
 /** English texts of the Core, keyed by the German source text. */
 export const englishTexts: Record<string, string> = {
+  "Verlauf zusammenfassen, Kontext sparen": "Summarize the conversation to free up context",
+  "Kontextverbrauch anzeigen": "Show context usage",
+  "CLAUDE.md für das Projekt anlegen": "Create CLAUDE.md for the project",
+  "Code-Review der Änderungen": "Review code changes",
+  "Sicherheits-Review der Änderungen": "Review changes for security issues",
+  "Sende zuerst eine Nachricht mit diesem Agenten.": "Send a message with this agent first.",
   "Codex gibt es für diese Plattform nicht als Download": "Codex is not available as a download for this platform",
   "{0} fehlt im Paket": "{0} is missing from the package",
   "{0} startet nicht – Download verworfen": "{0} does not start – download discarded",

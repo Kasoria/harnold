@@ -201,7 +201,7 @@ export async function* runNativeTurn(input: TurnInput): AsyncGenerator<TurnEvent
     agentMessageStore.append(sessionId, message);
   };
   const skills = agentExtensions.skills(input.location);
-  const compactRequested = Boolean(input.resumeSessionId) && /^\/compact\b/.test(input.promptText.trim());
+  const compactRequested = Boolean(input.resumeSessionId) && input.compactRequested;
   // Slash commands arrive already expanded (agent.ts does it for every program that can't).
   if (!compactRequested) remember(userMessageFor(input, input.promptText));
   let userMessageId = input.userMessageId;

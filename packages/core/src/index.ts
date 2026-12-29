@@ -672,6 +672,7 @@ app.post("/api/sessions/:sessionId/messages", async (context) => {
   if (!session) throw new Error(t("Session nicht gefunden"));
   assertMayRunAgent(accessOf(context), session);
   const actingUserId = actingUserIdOf(context);
+  agentRuntime.assertCommandAvailable(session, body.text, body.backendId);
   // While a turn runs, the message waits in the queue and starts afterwards.
   if (agentRuntime.isRunning(sessionId)) {
     // Like the Claude desktop app: the running turn picks the message up; otherwise it waits in the queue.

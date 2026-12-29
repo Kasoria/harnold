@@ -174,7 +174,8 @@ export function Composer(props: ComposerProps) {
     const timer = window.setInterval(() => setListeningSeconds(Math.floor((Date.now() - startedAt) / 1000)), 500);
     return () => window.clearInterval(timer);
   }, [listening]);
-  const [agentCommandList, setAgentCommandList] = useState<AgentCommand[]>([]);
+  const [loadedCommands, setLoadedCommands] = useState<{ projectId: string; backendId: AgentBackendId | null; commands: AgentCommand[] } | null>(null);
+  const commandMenuRef = useRef<HTMLDivElement>(null);
   const [highlightedCommandIndex, setHighlightedCommandIndex] = useState(0);
   const [commandMenuDismissed, setCommandMenuDismissed] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -258,22 +259,33 @@ export function Composer(props: ComposerProps) {
   const commandMenuOpen = commandQuery !== null && !commandMenuDismissed;
 
   useEffect(() => {
-    if (commandMenuOpen) api.listAgentCommands(props.projectId, backendId).then(setAgentCommandList).catch(() => setAgentCommandList([]));
+    if (!commandMenuOpen) return;
+    let cancelled = false;
+    const projectId = props.projectId;
+    api.listAgentCommands(projectId, backendId).then((commands) => {
+      if (!cancelled) setLoadedCommands({ projectId, backendId, commands });
+    }).catch(() => {
+      if (!cancelled) setLoadedCommands(null);
+    });
+    return () => { cancelled = true; };
   }, [commandMenuOpen, props.projectId, backendId]);
 
   const matchingCommands = useMemo(() => {
     if (commandQuery === null) return [];
+    const agentCommandList = loadedCommands?.projectId === props.projectId && loadedCommands.backendId === backendId ? loadedCommands.commands : [];
     const allCommands: ComposerCommand[] = [
       ...harnoldCommands,
       ...agentCommandList.filter((command) => !harnoldCommands.some((harnoldCommand) => harnoldCommand.name === command.name)).map((command) => ({ ...command, source: "agent" as const })),
     ];
     return allCommands
       .filter((command) => command.name.toLowerCase().includes(commandQuery))
-      .sort((first, second) => Number(!first.name.toLowerCase().startsWith(commandQuery)) - Number(!second.name.toLowerCase().startsWith(commandQuery)))
-      .slice(0, 50);
-  }, [commandQuery, agentCommandList]);
+      .sort((first, second) => Number(!first.name.toLowerCase().startsWith(commandQuery)) - Number(!second.name.toLowerCase().startsWith(commandQuery)));
+  }, [commandQuery, loadedCommands, props.projectId, backendId]);
 
-  useEffect(() => setHighlightedCommandIndex(0), [commandQuery]);
+  useEffect(() => setHighlightedCommandIndex(0), [commandQuery, props.projectId, backendId, loadedCommands]);
+  useEffect(() => {
+    commandMenuRef.current?.children[highlightedCommandIndex]?.scrollIntoView({ block: "nearest" });
+  }, [commandMenuOpen, highlightedCommandIndex, matchingCommands]);
   useEffect(() => {
     if (commandQuery === null) setCommandMenuDismissed(false);
   }, [commandQuery]);
@@ -554,6 +566,7 @@ export function Composer(props: ComposerProps) {
         )}
         {commandMenuOpen && matchingCommands.length > 0 && (
           <div
+            ref={commandMenuRef}
             role="listbox"
             className="absolute right-0 bottom-full left-0 z-20 mb-2 max-h-72 animate-in overflow-y-auto rounded-xl border bg-popover p-1 shadow-lg fade-in slide-in-from-bottom-1 duration-150"
           >

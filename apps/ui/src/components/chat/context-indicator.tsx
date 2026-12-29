@@ -54,11 +54,11 @@ export function ContextIndicator(props: {
   contextTokens: number | null;
   contextWindow: number | null;
   running: boolean;
-  /** Undefined = the program compacts on its own. */
-  onCompact: () => void;
+  /** Available once the selected agent has a conversation to compact. */
+  onCompact?: () => void;
   /** Project whose environment decides which login the limits belong to. */
   projectId: string;
-  /** False for agents that cannot measure the context by category (Codex …): only tokens and limits are shown. */
+  /** False for agents that cannot measure the context by category (Codex …): skip the category request. */
   hasBreakdown: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -171,7 +171,7 @@ export function ContextIndicator(props: {
           {loading && !breakdown && <div className="mt-3 text-[12px] text-muted-foreground">{t("Wird gemessen …")}</div>}
           {loadError && <div className="mt-3 text-[12px] text-destructive">{loadError}</div>}
 
-          {props.hasBreakdown && (
+          {props.onCompact && (
           <div className="mt-4 flex items-center justify-between gap-2 border-t pt-3">
             <span className="text-[11.5px] text-muted-foreground">{t("Komprimieren fasst den Verlauf zusammen.")}</span>
             <Button

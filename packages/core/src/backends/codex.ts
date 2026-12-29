@@ -422,7 +422,7 @@ export const codexBackend: AgentBackend = {
       input.signal.addEventListener("abort", abort, { once: true });
 
       if (input.signal.aborted) finish();
-      else if (input.resumeSessionId && /^\/compact\b/.test(input.promptText.trim())) await appServer.call("thread/compact/start", { threadId });
+      else if (input.resumeSessionId && input.compactRequested) await appServer.call("thread/compact/start", { threadId });
       else {
         await appServer.call("turn/start", {
           threadId,

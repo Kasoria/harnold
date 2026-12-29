@@ -69,6 +69,8 @@ export type TurnContext = {
 };
 
 export type TurnInput = TurnContext & {
+  /** Parsed before expanding skills or adding handover text. */
+  compactRequested: boolean;
   promptText: string;
   attachments: Attachment[];
   /** Id of the stored user message – checkpoint for rewinding files. */

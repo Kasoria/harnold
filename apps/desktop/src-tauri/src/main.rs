@@ -109,7 +109,7 @@ fn start_core(app: &AppHandle) -> Result<Child, String> {
     #[cfg(windows)]
     core_command.creation_flags(CREATE_NO_WINDOW);
     core_command
-        .arg("src/index.ts")
+        .arg(if cfg!(windows) { "src/index.mjs" } else { "src/index.ts" })
         .current_dir(&core_directory)
         .env("PATH", effective_path())
         .env("HARNOLD_HOST", "127.0.0.1")

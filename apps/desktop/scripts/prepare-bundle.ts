@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { signingIdentity } from "./signing.ts";
+import { bundleWindowsCore, verifyWindowsCore } from "./windows-core.ts";
 
 const nodeVersion = "26.13.1";
 const desktopDirectory = path.resolve(import.meta.dirname, "..");
@@ -118,5 +119,10 @@ function prepareUi() {
 await prepareNodeRuntime();
 prepareCore();
 prepareNativeModules(path.join(resourcesDirectory, "core"));
+if (isWindows) {
+  const coreDirectory = path.join(resourcesDirectory, "core");
+  await bundleWindowsCore(coreDirectory);
+  await verifyWindowsCore(coreDirectory, path.join(binariesDirectory, `node-${rustTriple}.exe`));
+}
 prepareUi();
 console.log("Desktop-Bundle vorbereitet.");

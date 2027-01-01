@@ -529,6 +529,7 @@ export const englishTexts: Record<string, string> = {
   "Verwendet in": "Used in",
   "Verwerfen": "Discard",
   "Voice in den Einstellungen einrichten": "Set up voice in settings",
+  "{0} ausgewählt": "{0} selected",
   "Vom Canvas entfernen": "Remove from canvas",
   "Vom Rechner übernehmen": "Take over from computer",
   "Vorhandener Ordner (optional, absoluter Pfad)": "Existing folder (optional, absolute path)",

@@ -34,6 +34,7 @@ type Viewport = { panX: number; panY: number; zoom: number };
 type WorldPoint = { x: number; y: number };
 
 type Interaction =
+  | { kind: "marquee"; startPoint: WorldPoint; previous: Set<string>; additive: boolean; frameId?: string }
   | { kind: "pan"; startClientX: number; startClientY: number; startPanX: number; startPanY: number }
   | { kind: "move"; elementId: string; startPoint: WorldPoint; originalPositions: Map<string, WorldPoint>; moved: boolean }
   | { kind: "resize"; elementId: string; startPoint: WorldPoint; startWidth: number; startHeight: number }
@@ -86,6 +87,10 @@ function boundsOf(allElements: CanvasElement[]) {
   return { minX, minY, maxX, maxY };
 }
 
+function extendsSelection(event: React.PointerEvent) {
+  return event.shiftKey || event.metaKey || event.ctrlKey;
+}
+
 function isTypingTarget(target: EventTarget | null) {
   return target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 }
@@ -98,7 +103,16 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
   const [viewportAnimating, setViewportAnimating] = useState(false);
   const [activeTool, setActiveTool] = useState<CanvasTool>("select");
   const [spaceHeld, setSpaceHeld] = useState(false);
-  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [selection, setSelection] = useState(new Set<string>());
+  const deletingRef = useRef(false);
+  const [marquee, setMarquee] = useState<Rect | null>(null);
+  const selectOnly = (id: string | null) => setSelection(new Set(id ? [id] : []));
+  const toggleSelection = (id: string) => {
+    const next = new Set(selection);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelection(next);
+  };
   const [editingElementId, setEditingElementId] = useState<string | null>(null);
   const [reloadKeysByPath, setReloadKeysByPath] = useState<Record<string, number>>({});
   const [interactionKind, setInteractionKind] = useState<Interaction["kind"] | null>(null);
@@ -201,13 +215,15 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
   const updateElement = (elementId: string, changes: Partial<CanvasElement>) =>
     setElements((previous) => previous.map((element) => (element.id === elementId ? { ...element, ...changes } : element)));
 
-  const removeElement = (elementId: string) => {
+  const removeSelection = () => {
     setElements((previous) =>
       previous
-        .filter((element) => element.id !== elementId && element.fromId !== elementId && element.toId !== elementId)
-        .map((element) => (element.frameId === elementId ? { ...element, frameId: null } : element)),
+        .filter((element) => !selection.has(element.id) && !(element.fromId && selection.has(element.fromId)) && !(element.toId && selection.has(element.toId)))
+        .map((element) => (element.frameId && selection.has(element.frameId) ? { ...element, frameId: null } : element)),
     );
-    setSelectedElementId(null);
+    setInteractiveElementId(null);
+    setEditingElementId(null);
+    selectOnly(null);
   };
 
   const zoomAround = (factor: number, screenX: number, screenY: number, animated = false) => {
@@ -237,11 +253,13 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       )
       .sort((first, second) => Number(first.type === "frame") - Number(second.type === "frame") || first.width * first.height - second.width * second.height)[0];
 
+  const elementsById = new Map(elements.map((element) => [element.id, element]));
+
   /** Where an element is drawn; connectors span between their two ends. */
   function displayRectOf(element: CanvasElement): Rect | null {
     if (element.type !== "connector") return element;
-    const fromElement = elements.find((candidate) => candidate.id === element.fromId);
-    const toElement = elements.find((candidate) => candidate.id === element.toId);
+    const fromElement = elementsById.get(element.fromId ?? "");
+    const toElement = elementsById.get(element.toId ?? "");
     if (!fromElement || !toElement) return null;
     const { start, end } = connectorEnds(fromElement, toElement);
     return { x: Math.min(start.x, end.x), y: Math.min(start.y, end.y), width: Math.abs(end.x - start.x), height: Math.abs(end.y - start.y) };
@@ -280,7 +298,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
   const locateElement = (element: CanvasElement) => {
     const container = containerRef.current;
     if (!container) return;
-    setSelectedElementId(element.id);
+    selectOnly(element.id);
     const zoom = clampZoom(Math.min(1, (container.clientWidth * 0.6) / Math.max(element.width, 1), (container.clientHeight * 0.6) / Math.max(element.height, 1)));
     setViewportAnimating(true);
     window.setTimeout(() => setViewportAnimating(false), 220);
@@ -314,14 +332,14 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       ...size,
     };
     setElements((previous) => [...previous, newElement]);
-    setSelectedElementId(newElement.id);
+    selectOnly(newElement.id);
   };
 
   const addAppTile = () => {
     const size = cardDefaults.app;
     const newElement: CanvasElement = { id: crypto.randomUUID(), type: "app", route: "/", ...findFreeSpot(size.width, size.height, viewportCenter()), ...size };
     setElements((previous) => [...previous, newElement]);
-    setSelectedElementId(newElement.id);
+    selectOnly(newElement.id);
   };
 
   const setAppViewport = (element: CanvasElement, device: keyof typeof appViewports) => {
@@ -449,7 +467,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       if (!interaction) return;
       if (interaction.kind === "create" || interaction.kind === "draw") {
         setElements((previous) => previous.filter((element) => element.id !== interaction.elementId));
-        setSelectedElementId(null);
+        selectOnly(null);
       } else if (interaction.kind === "move") {
         setElements((previous) =>
           previous.map((element) => {
@@ -527,6 +545,16 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
 
   // --- Keyboard ---
   useEffect(() => {
+    const handleDelete = (event: KeyboardEvent) => {
+      if (event.key !== "Backspace" && event.key !== "Delete") return;
+      if (!selection.size && !(event.repeat && deletingRef.current)) return;
+      if (isTypingTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!containerRef.current?.isConnected || containerRef.current.offsetParent === null) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      deletingRef.current = true;
+      if (selection.size && !interactionRef.current && !event.repeat) removeSelection();
+    };
     const handleKeyDown = (keyboardEvent: KeyboardEvent) => {
       if (isTypingTarget(keyboardEvent.target) || keyboardEvent.metaKey || keyboardEvent.ctrlKey || keyboardEvent.altKey) return;
       if (!containerRef.current?.isConnected || containerRef.current.offsetParent === null) return;
@@ -535,13 +563,17 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
         setSpaceHeld(true);
         return;
       }
-      if ((keyboardEvent.key === "Backspace" || keyboardEvent.key === "Delete") && selectedElementId) {
-        removeElement(selectedElementId);
-        return;
-      }
       if (keyboardEvent.key === "Escape") {
+        const interaction = interactionRef.current;
+        if (interaction?.kind === "marquee") {
+          setSelection(interaction.previous);
+          setMarquee(null);
+          interactionRef.current = null;
+          setInteractionKind(null);
+          return;
+        }
         setInteractiveElementId(null);
-        setSelectedElementId(null);
+        selectOnly(null);
         setActiveTool("select");
         return;
       }
@@ -554,16 +586,19 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       if (matchingTool) setActiveTool(matchingTool.tool);
     };
     const handleKeyUp = (keyboardEvent: KeyboardEvent) => {
+      if (keyboardEvent.key === "Backspace" || keyboardEvent.key === "Delete") deletingRef.current = false;
       if (keyboardEvent.key === " ") setSpaceHeld(false);
     };
+    window.addEventListener("keydown", handleDelete, true);
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
     return () => {
+      window.removeEventListener("keydown", handleDelete, true);
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedElementId]);
+  }, [selection]);
 
   // --- Pointer handling ---
   const beginInteraction = (interaction: Interaction, pointerEvent: React.PointerEvent) => {
@@ -573,6 +608,12 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
   };
 
   const panning = activeTool === "hand" || spaceHeld;
+
+  const beginMarquee = (pointerEvent: React.PointerEvent, startPoint: WorldPoint, frameId?: string) => {
+    const additive = extendsSelection(pointerEvent);
+    if (!additive) selectOnly(null);
+    beginInteraction({ kind: "marquee", startPoint, previous: selection, additive, frameId }, pointerEvent);
+  };
 
   const handleBackgroundPointerDown = (pointerEvent: React.PointerEvent) => {
     // A second finger is a pinch (handled by the touch listeners), not a new interaction.
@@ -592,8 +633,13 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
 
     switch (activeTool) {
       case "select":
+        if (pointerEvent.pointerType !== "touch") {
+          beginMarquee(pointerEvent, startPoint);
+          return;
+        }
+        // Touch keeps one-finger panning.
       case "connector":
-        setSelectedElementId(null);
+        selectOnly(null);
         beginInteraction(
           { kind: "pan", startClientX: pointerEvent.clientX, startClientY: pointerEvent.clientY, startPanX: viewport.panX, startPanY: viewport.panY },
           pointerEvent,
@@ -606,14 +652,14 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
           // Frames go first so they render behind content.
           return activeTool === "frame" ? [newElement, ...previous] : [...previous, newElement];
         });
-        setSelectedElementId(newElementId);
+        selectOnly(newElementId);
         beginInteraction({ kind: "create", elementId: newElementId, startPoint }, pointerEvent);
         return;
       case "text":
       case "note": {
         const size = activeTool === "note" ? { width: 200, height: 160 } : { width: 240, height: 40 };
         setElements((previous) => [...previous, { id: newElementId, type: activeTool, x: startPoint.x, y: startPoint.y, ...size, text: "" }]);
-        setSelectedElementId(newElementId);
+        selectOnly(newElementId);
         setEditingElementId(newElementId);
         setActiveTool("select");
         return;
@@ -638,14 +684,30 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     if (interactiveElementId && interactiveElementId !== element.id) setInteractiveElementId(null);
     if (editingElementId === element.id) return;
     setEditingElementId(null);
-    setSelectedElementId(element.id);
-    const movingIds = new Set([element.id]);
-    if (element.type === "frame") for (const child of elementsRef.current) if (child.frameId === element.id) movingIds.add(child.id);
+    const startPoint = toWorldPoint(pointerEvent.clientX, pointerEvent.clientY);
+    // Drag inside a frame to select its contents. Its title and edges move the frame.
+    if (element.type === "frame" && !selection.has(element.id) && pointerEvent.pointerType !== "touch") {
+      const inset = 6 / viewport.zoom;
+      if (startPoint.x > element.x + inset && startPoint.x < element.x + element.width - inset &&
+          startPoint.y > element.y + inset && startPoint.y < element.y + element.height - inset) {
+        beginMarquee(pointerEvent, startPoint, element.id);
+        return;
+      }
+    }
+    if (extendsSelection(pointerEvent)) {
+      toggleSelection(element.id);
+      return;
+    }
+    const movingIds = selection.has(element.id) ? new Set(selection) : new Set([element.id]);
+    if (!selection.has(element.id)) selectOnly(element.id);
+    for (const child of elementsRef.current) {
+      if (child.frameId && movingIds.has(child.frameId)) movingIds.add(child.id);
+    }
     const originalPositions = new Map(
-      elementsRef.current.filter((candidate) => movingIds.has(candidate.id)).map((candidate) => [candidate.id, { x: candidate.x, y: candidate.y }]),
+      elementsRef.current.filter((candidate) => candidate.type !== "connector" && movingIds.has(candidate.id)).map((candidate) => [candidate.id, { x: candidate.x, y: candidate.y }]),
     );
     beginInteraction(
-      { kind: "move", elementId: element.id, startPoint: toWorldPoint(pointerEvent.clientX, pointerEvent.clientY), originalPositions, moved: false },
+      { kind: "move", elementId: element.id, startPoint, originalPositions, moved: false },
       pointerEvent,
     );
   };
@@ -661,7 +723,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
 
   const handlePointerMove = (pointerEvent: React.PointerEvent) => {
     const interaction = interactionRef.current;
-    if (!interaction) return;
+    if (!interaction || !pointerEvent.isPrimary) return;
     if (interaction.kind === "pan") {
       setViewport((previous) => ({
         ...previous,
@@ -672,13 +734,39 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     }
     const currentPoint = toWorldPoint(pointerEvent.clientX, pointerEvent.clientY);
     switch (interaction.kind) {
+      case "marquee": {
+        const { startPoint, previous, additive } = interaction;
+        const area = {
+          x: Math.min(startPoint.x, currentPoint.x),
+          y: Math.min(startPoint.y, currentPoint.y),
+          width: Math.abs(currentPoint.x - startPoint.x),
+          height: Math.abs(currentPoint.y - startPoint.y),
+        };
+        if (!marquee && Math.max(area.width, area.height) * viewport.zoom < 3) return;
+        setMarquee(area);
+        const next = new Set(additive ? previous : []);
+        const right = area.x + area.width;
+        const bottom = area.y + area.height;
+        for (const element of elements) {
+          const rect = displayRectOf(element);
+          if (!rect) continue;
+          // Enclose frames and both ends of a connector to avoid incidental selection.
+          const hit = element.type === "frame" || element.type === "connector"
+            ? rect.x >= area.x && rect.y >= area.y && rect.x + rect.width <= right && rect.y + rect.height <= bottom
+            : rect.x <= right && rect.y <= bottom && rect.x + rect.width >= area.x && rect.y + rect.height >= area.y;
+          if (hit) next.add(element.id);
+        }
+        setSelection(next);
+        return;
+      }
       case "connect":
         setConnectPreview({ fromId: interaction.fromId, ...currentPoint });
         return;
       case "move": {
         const deltaX = currentPoint.x - interaction.startPoint.x;
         const deltaY = currentPoint.y - interaction.startPoint.y;
-        if (Math.abs(deltaX) + Math.abs(deltaY) > 0.5) interaction.moved = true;
+        if (!interaction.moved && Math.hypot(deltaX, deltaY) * viewport.zoom < 3) return;
+        interaction.moved = true;
         setElements((previous) =>
           previous.map((element) => {
             const originalPosition = interaction.originalPositions.get(element.id);
@@ -723,6 +811,17 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     setInteractionKind(null);
     if (!interaction) return;
 
+    if (interaction.kind === "marquee") {
+      setMarquee(null);
+      if (pointerEvent.type === "pointercancel") setSelection(interaction.previous);
+      else if (!marquee && interaction.frameId) {
+        if (interaction.additive) toggleSelection(interaction.frameId);
+        else selectOnly(interaction.frameId);
+      }
+      return;
+    }
+    if (interaction.kind === "move" && !interaction.moved && pointerEvent.type !== "pointercancel") selectOnly(interaction.elementId);
+
     if (interaction.kind === "connect") {
       setConnectPreview(null);
       const target = elementAt(toWorldPoint(pointerEvent.clientX, pointerEvent.clientY));
@@ -732,7 +831,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       if (target && target.id !== interaction.fromId && !alreadyConnected) {
         const connectorId = crypto.randomUUID();
         setElements((previous) => [...previous, { id: connectorId, type: "connector", x: 0, y: 0, width: 0, height: 0, fromId: interaction.fromId, toId: target.id }]);
-        setSelectedElementId(connectorId);
+        selectOnly(connectorId);
       }
       setActiveTool("select");
       return;
@@ -749,23 +848,26 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
       setActiveTool("select");
     }
 
-    // After moving a non-frame element, assign it to the smallest frame containing its center.
     if (interaction.kind === "move" && interaction.moved) {
       setElements((previous) => {
-        const movedElement = previous.find((element) => element.id === interaction.elementId);
-        if (!movedElement || movedElement.type === "frame") return previous;
-        const centerX = movedElement.x + movedElement.width / 2;
-        const centerY = movedElement.y + movedElement.height / 2;
-        const containingFrame = previous
-          .filter((element) => element.type === "frame" && centerX >= element.x && centerX <= element.x + element.width && centerY >= element.y && centerY <= element.y + element.height)
-          .sort((first, second) => first.width * first.height - second.width * second.height)[0];
-        return previous.map((element) => (element.id === movedElement.id ? { ...element, frameId: containingFrame?.id ?? null } : element));
+        const frames = previous.filter((element) => element.type === "frame")
+          .sort((first, second) => first.width * first.height - second.width * second.height);
+        return previous.map((element) => {
+          if (element.type === "frame" || !interaction.originalPositions.has(element.id)) return element;
+          if (element.frameId && interaction.originalPositions.has(element.frameId)) return element;
+          const centerX = element.x + element.width / 2;
+          const centerY = element.y + element.height / 2;
+          const frame = frames.find((candidate) => centerX >= candidate.x && centerX <= candidate.x + candidate.width &&
+            centerY >= candidate.y && centerY <= candidate.y + candidate.height);
+          return { ...element, frameId: frame?.id ?? null };
+        });
       });
     }
   };
 
   // --- Selection actions ---
-  const selectedElement = elements.find((element) => element.id === selectedElementId) ?? null;
+  const selectedElements = elements.filter((element) => selection.has(element.id));
+  const selectedElement = selectedElements.length === 1 ? selectedElements[0] : null;
 
   const labelOf = (element: CanvasElement | undefined): string =>
     !element ? "?" : element.title || element.path?.split("/").pop() || element.text?.slice(0, 40) || (element.type === "app" ? t("App") : element.type);
@@ -818,17 +920,18 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
     return () => window.clearTimeout(timer);
   }, [coarsePointer, viewport]);
   const previewIds = coarsePointer
-    ? mobilePreviewIds(elements, previewViewport, containerSize, selectedElementId, interactiveElementId)
+    ? mobilePreviewIds(elements, previewViewport, containerSize, selectedElement?.id ?? null, interactiveElementId)
     : null;
 
-  const selectedRect = selectedElement ? displayRectOf(selectedElement) : null;
-  const selectionToolbarPosition =
-    selectedElement && selectedRect
-      ? {
-          left: Math.min(Math.max(8, selectedRect.x * viewport.zoom + viewport.panX), containerSize.width - 320),
-          top: Math.max(8, (selectedRect.y - (selectedElement.type === "frame" ? 28 : 0)) * viewport.zoom + viewport.panY - 44),
-        }
-      : null;
+  const selectedRects = selectedElements.map(displayRectOf).filter((rect): rect is Rect => rect !== null);
+  const selectionLeft = Math.min(...selectedRects.map((rect) => rect.x)) * viewport.zoom + viewport.panX;
+  const selectionTop = Math.min(...selectedRects.map((rect) => rect.y)) * viewport.zoom + viewport.panY;
+  const selectionToolbarPosition = selectedRects.length
+    ? {
+        left: Math.max(8, Math.min(selectionLeft, containerSize.width - (selectedElement ? 320 : 245))),
+        top: Math.max(8, Math.min(selectionTop - 44 - (selectedElement?.type === "frame" ? 28 * viewport.zoom : 0), containerSize.height - 44)),
+      }
+    : null;
 
   const renderElement = (element: CanvasElement) => {
     const projectReloadKey = !element.root && element.path !== undefined ? (reloadKeysByPath[element.path] ?? 0) : 0;
@@ -839,7 +942,8 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
         projectId={projectId}
         previewEnabled={previewIds === null || previewIds.has(element.id)}
         zoom={viewport.zoom}
-        selected={element.id === selectedElementId}
+        selected={selection.has(element.id)}
+        multiple={selection.size > 1}
         editing={element.id === editingElementId}
         reloadKey={element.type === "app" ? 0 : projectReloadKey + latestActivityAt(element)}
         devServers={props.devServers}
@@ -870,6 +974,15 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
   return (
     <div
       ref={containerRef}
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a" && !isTypingTarget(event.target) && !interactionRef.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          setSelection(new Set(elements.map((element) => element.id)));
+          setInteractiveElementId(null);
+        }
+      }}
       className={cn("relative size-full touch-none overflow-hidden bg-canvas outline-none select-none", cursorClassName)}
       style={{
         backgroundImage: "radial-gradient(color-mix(in oklch, var(--foreground) 14%, transparent) 1px, transparent 1px)",
@@ -902,11 +1015,11 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
           {elements
             .filter((element) => element.type === "connector")
             .map((connector) => {
-              const fromElement = elements.find((candidate) => candidate.id === connector.fromId);
-              const toElement = elements.find((candidate) => candidate.id === connector.toId);
+              const fromElement = elementsById.get(connector.fromId ?? "");
+              const toElement = elementsById.get(connector.toId ?? "");
               if (!fromElement || !toElement) return null;
               const { start, end } = connectorEnds(fromElement, toElement);
-              const isSelected = connector.id === selectedElementId;
+              const isSelected = selection.has(connector.id);
               const strokeWidth = 2 / Math.min(viewport.zoom, 1);
               return (
                 <g key={connector.id}>
@@ -919,9 +1032,10 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
                     strokeWidth={14 / viewport.zoom}
                     style={{ pointerEvents: "stroke", cursor: "pointer" }}
                     onPointerDown={(pointerEvent) => {
-                      if (activeTool !== "select" || pointerEvent.button !== 0) return;
+                      if (activeTool !== "select" || panning || pointerEvent.button !== 0) return;
                       pointerEvent.stopPropagation();
-                      setSelectedElementId(connector.id);
+                      if (extendsSelection(pointerEvent)) toggleSelection(connector.id);
+                      else selectOnly(connector.id);
                     }}
                   />
                   <line
@@ -951,7 +1065,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
             })}
           {connectPreview &&
             (() => {
-              const fromElement = elements.find((candidate) => candidate.id === connectPreview.fromId);
+              const fromElement = elementsById.get(connectPreview.fromId ?? "");
               if (!fromElement) return null;
               const start = edgePoint(fromElement, connectPreview.x, connectPreview.y);
               return (
@@ -969,6 +1083,10 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
             })()}
         </svg>
         {elements.filter((element) => element.type !== "frame" && element.type !== "connector").map((element) => renderElement(element))}
+        {marquee && (
+          <div className="pointer-events-none absolute border-sky-500 bg-sky-500/10"
+            style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height, borderWidth: 1 / viewport.zoom }} />
+        )}
       </div>
 
       {loaded && elements.length === 0 && (
@@ -977,22 +1095,23 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
         </div>
       )}
 
-      {selectedElement && selectionToolbarPosition && !interactionKind && (
+      {selectionToolbarPosition && !interactionKind && (
         <div
-          key={selectedElement.id}
+          key={selectedElement?.id ?? "multiple"}
           className="absolute z-20 flex animate-in items-center gap-0.5 rounded-lg border bg-popover p-0.5 shadow-md fade-in slide-in-from-bottom-1 duration-150"
           style={selectionToolbarPosition}
           onPointerDown={(pointerEvent) => pointerEvent.stopPropagation()}
         >
-          <Button size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-[12px]" onClick={() => props.onSendToAgent(describeForAgent(selectedElement))}>
+          {!selectedElement && <span className="px-2 text-xs text-muted-foreground">{t("{0} ausgewählt", selectedElements.length)}</span>}
+          <Button size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-[12px]" onClick={() => props.onSendToAgent(selectedElements.map(describeForAgent).join(""))}>
             <MessageSquarePlus className="size-3.5" /> {t("An Agent")}
           </Button>
-          {(selectedElement.type === "artifact" || selectedElement.type === "file") && selectedElement.path && (
+          {(selectedElement?.type === "artifact" || selectedElement?.type === "file") && selectedElement.path && (
             <Button size="sm" variant="ghost" className="h-7 gap-1.5 px-2 text-[12px]" onClick={() => props.onOpenFile(selectedElement.path!, selectedElement.root)}>
               <ExternalLink className="size-3.5" /> {t("Öffnen")}
             </Button>
           )}
-          {selectedElement.type === "app" && (
+          {selectedElement?.type === "app" && (
             <>
               <ToolbarInput
                 key={`route-${selectedElement.id}`}
@@ -1028,7 +1147,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
               </IconButton>
             </>
           )}
-          {selectedElement.type === "connector" && (
+          {selectedElement?.type === "connector" && (
             <ToolbarInput
               key={`label-${selectedElement.id}`}
               initialValue={selectedElement.text ?? ""}
@@ -1043,7 +1162,7 @@ export function ProjectCanvas(props: ProjectCanvasProps) {
             variant="ghost"
             className="size-7 text-muted-foreground hover:text-destructive"
             aria-label={t("Vom Canvas entfernen")}
-            onClick={() => removeElement(selectedElement.id)}
+            onClick={removeSelection}
           >
             <Trash2 className="size-3.5" />
           </Button>

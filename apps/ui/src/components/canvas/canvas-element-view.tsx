@@ -10,6 +10,7 @@ type CanvasElementViewProps = {
   element: CanvasElement;
   projectId: string;
   selected: boolean;
+  multiple: boolean;
   editing: boolean;
   reloadKey: number;
   zoom: number;
@@ -197,7 +198,7 @@ export function CanvasElementView(props: CanvasElementViewProps) {
         )}
         style={{ boxShadow: `0 0 0 ${1.5 * inverseZoom}px rgb(14 165 233)` }}
       />
-      {props.selected && element.type !== "drawing" && (
+      {props.selected && !props.multiple && element.type !== "drawing" && (
         <div
           className="absolute -right-1.5 -bottom-1.5 cursor-nwse-resize rounded-sm border-2 border-sky-500 bg-white"
           style={{ width: 10 * inverseZoom, height: 10 * inverseZoom, borderWidth: 1.5 * inverseZoom }}

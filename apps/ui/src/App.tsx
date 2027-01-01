@@ -1,3 +1,5 @@
+import { ProjectLinkContext } from "@/components/project-link";
+import { resolveProjectLink, type LinkSource } from "@/lib/project-link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels";
@@ -105,6 +107,7 @@ export function App() {
   const [activeEnvironmentId, setActiveEnvironmentId] = useState<string | null>(() => safeStorage.getItem(activeEnvironmentStorageKey));
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
   const [iconDialogProject, setIconDialogProject] = useState<Project | null>(null);
+  const [linkedFile, setLinkedFile] = useState<{ projectId: string; root: string; path: string } | null>(null);
   /** Project shown in the memory screen; follows the active project until picked there. */
   const [memoryProjectId, setMemoryProjectId] = useState<string | null>(null);
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettingsView | null>(null);
@@ -1205,9 +1208,38 @@ export function App() {
     </ErrorBoundary>
   );
 
+  const openProjectLink = async (href: string, source?: LinkSource) => {
+    const project = (route.screen === "memory" && projects.find(candidate => candidate.id === memoryProjectId)) || activeProject;
+    try {
+      if (!project) throw new Error(t("Dateilink kann nicht geöffnet werden."));
+      let target = resolveProjectLink(href, project.path, source);
+      if (!target && href.startsWith("/")) {
+        const roots = await api.listProjectRoots(project.id);
+        target = resolveProjectLink(href, project.path, source, roots.map(root => root.path));
+      }
+      if (!target) throw new Error(t("Dateilink kann nicht geöffnet werden."));
+      if ("scope" in target) {
+        setMemoryProjectId(project.id);
+        navigate(routePath("memory", target.scope, ...target.path.split("/")));
+      } else {
+        if (project.id !== activeProjectId) {
+          setActiveProjectId(project.id);
+          setActiveSessionId(null);
+        }
+        setLinkedFile({ projectId: project.id, ...target });
+        navigate("/");
+        setWorkspaceVisibility(true);
+      }
+    } catch (error) {
+      reportError(error);
+    }
+  };
+
   const workspacePane = activeProject ? (
     <ErrorBoundary area={t("Workspace")} resetKey={activeProject.id}>
       <WorkspacePane
+        linkedFile={linkedFile?.projectId === activeProject.id ? linkedFile : null}
+        onLinkHandled={() => setLinkedFile(null)}
         key={activeProject.id}
         project={activeProject}
         resolvedTheme={resolvedTheme}
@@ -1274,7 +1306,8 @@ export function App() {
   );
 
   return (
-    <TooltipProvider delayDuration={400}>
+    <ProjectLinkContext.Provider value={openProjectLink}>
+      <TooltipProvider delayDuration={400}>
       <div className={cn("h-full", panelsAnimating && "panels-animating")}>
         {!liveConnected && (
           <div role="status" className="fixed left-1/2 top-2 z-50 -translate-x-1/2 rounded-md border bg-background px-3 py-1.5 text-xs text-muted-foreground shadow-md">
@@ -1400,6 +1433,7 @@ export function App() {
         onOpenSession={(reference) => openSessionFromScreen(reference.projectId, reference.sessionId)}
       />
       <Toaster />
-    </TooltipProvider>
+      </TooltipProvider>
+    </ProjectLinkContext.Provider>
   );
 }

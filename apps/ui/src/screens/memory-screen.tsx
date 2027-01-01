@@ -1,3 +1,4 @@
+import { ProjectLink, projectUrlTransform } from "@/components/project-link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { ExternalLink, FileText, Loader2, Paperclip, Plus, Search, Settings2, Trash2 } from "lucide-react";
@@ -161,8 +162,10 @@ export function MemoryScreen(props: MemoryScreenProps) {
       setEditorMode("edit");
       return setEditor({ noteRef: null, draftScope: projectId ? "project" : "workspace", draftPath: "", content: "# \n", savedContent: "" });
     }
-    if (editor?.noteRef && sameNote(editor.noteRef, selection)) return;
-    const noteRef: MemoryNoteRef = { scope: selection.scope, projectId: selection.scope === "workspace" ? null : projectId, path: selection.path };
+    const selectedProjectId = selection.scope === "workspace" ? null : projectId;
+    if (editor?.noteRef && editor.noteRef.projectId === selectedProjectId && sameNote(editor.noteRef, selection)) return;
+    let cancelled = false;
+    const noteRef: MemoryNoteRef = { scope: selection.scope, projectId: selectedProjectId, path: selection.path };
     api
       .readMemoryNote(noteRef)
       .catch((readError) => {
@@ -170,15 +173,18 @@ export function MemoryScreen(props: MemoryScreenProps) {
         throw readError;
       })
       .then((content) => {
+        if (cancelled) return;
         setEditorMode("edit");
         setEditor({ noteRef, draftScope: noteRef.scope, draftPath: noteRef.path, content, savedContent: content });
       })
       .catch((readError) => {
+        if (cancelled) return;
         onError(readError);
         props.onSelect(null);
       });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.selection, projectId]);
+  }, [typeof props.selection === "object" ? props.selection?.scope : props.selection, typeof props.selection === "object" ? props.selection?.path : null, projectId]);
 
   const visibleNotes = useMemo(() => {
     const sourceNotes: (MemoryNoteSummary | MemorySearchHit)[] = searchHits ?? noteSummaries;
@@ -227,8 +233,9 @@ export function MemoryScreen(props: MemoryScreenProps) {
   const updateEditor = (changes: Partial<EditorState>) => setEditor((previous) => (previous ? { ...previous, ...changes } : previous));
   const dirty = editor ? editor.content !== editor.savedContent : false;
 
+  const canLeaveNote = () => !dirty || confirmAction({ title: t("Ungespeicherte Änderungen verwerfen?"), confirmLabel: t("Verwerfen") });
   const selectNote = async (selection: MemorySelection) => {
-    if (dirty && !(await confirmAction({ title: t("Ungespeicherte Änderungen verwerfen?"), confirmLabel: t("Verwerfen") }))) return;
+    if (!(await canLeaveNote())) return;
     props.onSelect(selection);
   };
 
@@ -492,7 +499,7 @@ export function MemoryScreen(props: MemoryScreenProps) {
       ) : (
         <div key="preview" className="flex-1 animate-in overflow-y-auto fade-in duration-150">
           <div className="chat-markdown mx-auto max-w-3xl px-4 py-4 md:px-6 md:py-5 text-[14px] leading-relaxed">
-            <ReactMarkdown>{editor.content}</ReactMarkdown>
+            <ReactMarkdown urlTransform={projectUrlTransform} components={{ a: link => <ProjectLink {...link} source={editor.noteRef ?? undefined} beforeOpen={canLeaveNote} /> }}>{editor.content}</ReactMarkdown>
           </div>
         </div>
       )}

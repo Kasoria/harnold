@@ -25,6 +25,8 @@ const TerminalPanel = lazy(() => import("./terminal-panel").then((terminalModule
 type WorkspaceView = "canvas" | "preview" | "code" | "app" | "git";
 
 type WorkspacePaneProps = {
+  linkedFile: FileSelection | null;
+  onLinkHandled: () => void;
   project: Project;
   resolvedTheme: "light" | "dark";
   fileChangeCounter: number;
@@ -152,13 +154,16 @@ export function WorkspacePane(props: WorkspacePaneProps) {
     const editorShown = activeView === "code" || (activeView === "preview" && !selectionInProjectFolder);
     if (!selectedPath || !editorShown) return;
     if (editorIsDirty && selectionInProjectFolder && props.lastChangedPaths.includes(selectedPath)) return; // keep unsaved local edits
+    let cancelled = false;
     api
       .readFile(project.id, selectedPath, selection?.root)
       .then(({ content }) => {
+        if (cancelled) return;
         setEditorContent(content);
         setSavedContent(content);
       })
-      .catch(onError);
+      .catch(error => { if (!cancelled) onError(error); });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id, selection?.root, selectedPath, activeView, previewReloadKey]);
 
@@ -167,6 +172,17 @@ export function WorkspacePane(props: WorkspacePaneProps) {
     setSelection(nextSelection);
     setActiveView(nextSelection.root === project.path && previewableExtensions.test(nextSelection.path) ? "preview" : "code");
   };
+
+  useEffect(() => {
+    if (!props.linkedFile) return;
+    props.onLinkHandled();
+    if (editorIsDirty && (selection?.root !== props.linkedFile.root || selectedPath !== props.linkedFile.path)) {
+      toast.error(t("Bitte speichere zuerst die geöffnete Datei."));
+      return;
+    }
+    selectFile(props.linkedFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.linkedFile]);
 
   // Outside the project folder the chat gets the absolute path.
   const referenceFile = (fileSelection: FileSelection) =>

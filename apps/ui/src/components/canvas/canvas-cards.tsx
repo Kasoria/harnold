@@ -1,3 +1,4 @@
+import { ProjectLink, projectUrlTransform } from "@/components/project-link";
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -101,7 +102,7 @@ export function FileCard(props: { element: CanvasElement; projectId: string; roo
           <p className="p-3 text-[12px] text-muted-foreground">{t("Keine Vorschau für diese Datei.")}</p>
         ) : isMarkdown ? (
           <div className="chat-markdown px-3 py-2 text-[12px] leading-snug">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{previewText}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={projectUrlTransform} components={{ a: link => <ProjectLink {...link} source={{ path: element.path ?? "", root: element.root }} /> }}>{previewText}</ReactMarkdown>
           </div>
         ) : (
           <pre className="flex px-0 py-1.5 font-mono text-[10.5px] leading-[1.45]">

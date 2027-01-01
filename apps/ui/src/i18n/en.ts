@@ -1,5 +1,7 @@
 /** English UI texts, keyed by the German source text. Missing keys fall back to German. */
 export const englishTexts: Record<string, string> = {
+  "Dateilink kann nicht geöffnet werden.": "Unable to open file link.",
+  "Bitte speichere zuerst die geöffnete Datei.": "Please save the open file first.",
   "Modellliste aktualisieren": "Refresh model list",
   "aktuell": "up to date",
   "Update fehlgeschlagen:": "Update failed:",

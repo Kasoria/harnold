@@ -1,5 +1,6 @@
 /** English texts of the Core, keyed by the German source text. */
 export const englishTexts: Record<string, string> = {
+  "Codex hat den Durchlauf nicht innerhalb von 60 Sekunden gestartet. Bitte erneut versuchen.": "Codex did not start the turn within 60 seconds. Please try again.",
   "Verlauf zusammenfassen, Kontext sparen": "Summarize the conversation to free up context",
   "Kontextverbrauch anzeigen": "Show context usage",
   "CLAUDE.md für das Projekt anlegen": "Create CLAUDE.md for the project",

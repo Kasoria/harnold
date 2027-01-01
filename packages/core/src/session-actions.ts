@@ -103,7 +103,7 @@ export const sessionActions = {
     if (editedIndex < 0) throw new Error(t("Nachricht nicht gefunden"));
     const keptItems = chatItems.slice(0, editedIndex);
     const lastTurnResult = [...keptItems].reverse().find((chatItem) => chatItem.kind === "turn_result");
-    // Claude Code and Codex branch their own conversation off at that point; every other case gets the history handed over.
+    // Only backends with forkAtMessage use this pointer. Others receive the copied history.
     const pendingFork: PendingFork | null =
       lastTurnResult?.kind === "turn_result" && lastTurnResult.agentSessionId && lastTurnResult.lastChainUuid
         ? { mode: "resume", agentSessionId: lastTurnResult.agentSessionId, resumeAt: lastTurnResult.lastChainUuid, backendId: lastTurnResult.backendId }

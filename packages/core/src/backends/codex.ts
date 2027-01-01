@@ -224,7 +224,8 @@ function steerRunningTurn(sessionId: string, turn: RunningTurn, userInput: AppSe
 export const codexBackend: AgentBackend = {
   id: "codex",
   name: "Codex",
-  capabilities: { interactivePermissions: true, questions: true, contextBreakdown: false, forkAtMessage: true, effort: true, steering: true, rewindFiles: true, extensions: true },
+  // thread/fork can stall before turn/start. Edited messages use Harnold's branch history via handoverFor.
+  capabilities: { interactivePermissions: true, questions: true, contextBreakdown: false, forkAtMessage: false, effort: true, steering: true, rewindFiles: true, extensions: true },
 
   async status(forceRefresh = false) {
     const codexStatus = await codexAuth.status(forceRefresh);
@@ -363,6 +364,11 @@ export const codexBackend: AgentBackend = {
       appServer = await startAppServer(
         input.sandbox ? sandboxedExecutable(input.sandbox, await codexExecutable()) : await codexExecutable(),
         {
+          startup: {
+            signal: input.signal,
+            timeoutMs: 60_000,
+            timeoutMessage: t("Codex hat den Durchlauf nicht innerhalb von 60 Sekunden gestartet. Bitte erneut versuchen."),
+          },
           env: toStringEnvironment(input.env),
           cwd: input.workingDirectory,
           config: {
@@ -406,20 +412,12 @@ export const codexBackend: AgentBackend = {
         developerInstructions: [codexConfig.developerInstructions, input.systemPromptAppend, skillsSection(input)].filter(Boolean).join("\n\n"),
         ...(input.model && input.model !== codexDefaultModel ? { model: input.model } : {}),
       };
-      // A version created by editing a message branches the thread after the turn before that message.
-      const fork = !input.resumeSessionId && input.pendingFork?.mode === "resume" ? input.pendingFork : null;
       const opened = await appServer.call<{ thread: { id: string } }>(
-        input.resumeSessionId ? "thread/resume" : fork ? "thread/fork" : "thread/start",
-        input.resumeSessionId ? { ...threadParams, threadId: input.resumeSessionId } : fork ? { ...threadParams, threadId: fork.agentSessionId, lastTurnId: fork.resumeAt } : threadParams,
+        input.resumeSessionId ? "thread/resume" : "thread/start",
+        input.resumeSessionId ? { ...threadParams, threadId: input.resumeSessionId } : threadParams,
       );
       threadId = opened.thread.id;
       yield { type: "session_started", agentSessionId: threadId };
-
-      abort = () => {
-        void appServer?.call("turn/interrupt", { threadId, turnId }).catch(() => undefined);
-        setTimeout(finish, 2_000);
-      };
-      input.signal.addEventListener("abort", abort, { once: true });
 
       if (input.signal.aborted) finish();
       else if (input.resumeSessionId && input.compactRequested) await appServer.call("thread/compact/start", { threadId });
@@ -434,6 +432,14 @@ export const codexBackend: AgentBackend = {
         });
       }
 
+      appServer.finishStartup();
+      abort = () => {
+        void appServer?.call("turn/interrupt", { threadId, turnId }).catch(() => undefined);
+        setTimeout(finish, 2_000);
+      };
+      input.signal.addEventListener("abort", abort, { once: true });
+
+      if (input.signal.aborted) finish();
       while (!finished || events.length) {
         const event = events.shift();
         if (event) yield event;

@@ -17,6 +17,7 @@ export type AppServerHandlers = {
 
 export type AppServer = {
   call<Result = unknown>(method: string, params: AppServerParams): Promise<Result>;
+  finishStartup(): void;
   close(): void;
 };
 
@@ -37,7 +38,17 @@ function tomlValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export async function startAppServer(executablePath: string, options: { config: AppServerParams; env: NodeJS.ProcessEnv; cwd: string; timeout?: number }, handlers: AppServerHandlers): Promise<AppServer> {
+type AppServerOptions = {
+  config: AppServerParams;
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  timeout?: number;
+  startup?: { signal: AbortSignal; timeoutMs: number; timeoutMessage: string };
+};
+
+export async function startAppServer(executablePath: string, options: AppServerOptions, handlers: AppServerHandlers): Promise<AppServer> {
+  const { startup } = options;
+  startup?.signal.throwIfAborted();
   const child = spawn(executablePath, ["app-server", ...configOverrides(options.config)], { env: options.env, cwd: options.cwd, timeout: options.timeout, stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map<number, { resolve: (result: unknown) => void; reject: (error: Error) => void }>();
   let nextId = 0;
@@ -81,7 +92,21 @@ export async function startAppServer(executablePath: string, options: { config: 
     }
   });
 
+  // A stalled RPC cannot acknowledge turn/interrupt. Reject it locally before killing the process.
+  const failStartup = (message: string) => {
+    end(message);
+    child.kill("SIGKILL");
+  };
+  const cancelStartup = () => failStartup("AbortError");
+  const startupTimer = startup && setTimeout(() => failStartup(startup.timeoutMessage), startup.timeoutMs);
+  startup?.signal.addEventListener("abort", cancelStartup, { once: true });
+  const finishStartup = () => {
+    clearTimeout(startupTimer);
+    startup?.signal.removeEventListener("abort", cancelStartup);
+  };
+
   const appServer: AppServer = {
+    finishStartup,
     call: <Result>(method: string, params: AppServerParams) =>
       new Promise<Result>((resolve, reject) => {
         if (closed) return reject(new Error(errorOutput.trim() || "codex app-server beendet"));
@@ -90,7 +115,10 @@ export async function startAppServer(executablePath: string, options: { config: 
         send({ id, method, params });
       }),
     close() {
+      finishStartup();
+      if (closed) return;
       closed = true;
+      for (const waiting of pending.values()) waiting.reject(new Error("codex app-server beendet"));
       pending.clear();
       child.kill();
     },
